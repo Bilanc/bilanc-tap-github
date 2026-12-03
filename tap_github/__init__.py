@@ -3128,8 +3128,9 @@ def do_sync(config, state, catalog, skip_state_init=False):
         # of STATE messages by a factor of the selected-stream count.
         singer.write_state(state)
 
-    if state.pop(LAST_SYNCED_REPOSITORY_KEY, None):
-        singer.write_state(state)
+    if not skip_state_init:
+        if state.pop(LAST_SYNCED_REPOSITORY_KEY, None):
+            singer.write_state(state)
 
     return state
 
@@ -3138,7 +3139,7 @@ def resume_repository_index(config, state, repositories):
     if not config.get("resume_from_last_repository"):
         return 0
     last_repository = (state or {}).get(LAST_SYNCED_REPOSITORY_KEY)
-    if last_repository not in repositories:
+    if last_repository is None or last_repository not in repositories:
         return 0
     return repositories.index(last_repository) + 1
 
@@ -3181,7 +3182,14 @@ def do_sync_all_installations(config, state, catalog):
         state = translate_state(state, catalog, all_repos)
         singer.write_state(state)
 
+    saved_checkpoint = state.get(LAST_SYNCED_REPOSITORY_KEY)
+
     for inst, repos in plan:
+        if saved_checkpoint is not None:
+            state[LAST_SYNCED_REPOSITORY_KEY] = saved_checkpoint
+        elif LAST_SYNCED_REPOSITORY_KEY in state:
+            del state[LAST_SYNCED_REPOSITORY_KEY]
+
         if inst["account_type"] == "Organization":
             organization = inst["account"]
         else:
@@ -3201,6 +3209,9 @@ def do_sync_all_installations(config, state, catalog):
         if repos:
             install_config["repository"] = " ".join(repos)
         state = do_sync(install_config, state, catalog, skip_state_init=True)
+
+    if state.pop(LAST_SYNCED_REPOSITORY_KEY, None):
+        singer.write_state(state)
 
     return state
 
