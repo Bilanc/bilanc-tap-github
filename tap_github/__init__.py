@@ -2988,6 +2988,8 @@ SUB_STREAMS = {
     "workflows": ["workflow_runs", "workflow_run_jobs"],
 }
 
+LAST_SYNCED_REPOSITORY_KEY = "last_synced_repository"
+
 RUN_ONCE_STREAMS = {
     "teams",
     "organizations",
@@ -3042,8 +3044,18 @@ def do_sync(config, state, catalog, skip_state_init=False):
             state = translate_state(state, catalog, repositories)
             singer.write_state(state)
 
+    resume_index = resume_repository_index(config, state, repositories)
+    if resume_index:
+        logger.info(
+            "Resuming after repository %s; skipping %s finished repositories",
+            repositories[resume_index - 1],
+            resume_index,
+        )
+
     # pylint: disable=too-many-nested-blocks
     for index, repo in enumerate(repositories):
+        if index < resume_index:
+            continue
         if repo:
             logger.info("Starting sync of repository: %s", repo)
 
@@ -3105,6 +3117,9 @@ def do_sync(config, state, catalog, skip_state_init=False):
                         stream_schemas, repo, state, stream_mdata, start_date
                     )
 
+        if repo:
+            state[LAST_SYNCED_REPOSITORY_KEY] = repo
+
         # Emit state once per repo rather than after every stream. The state
         # dict accumulates a bookmark for every (repo, stream) pair and only
         # grows, so writing it inside the stream loop re-serialised the whole
@@ -3113,7 +3128,19 @@ def do_sync(config, state, catalog, skip_state_init=False):
         # of STATE messages by a factor of the selected-stream count.
         singer.write_state(state)
 
+    if state.pop(LAST_SYNCED_REPOSITORY_KEY, None):
+        singer.write_state(state)
+
     return state
+
+
+def resume_repository_index(config, state, repositories):
+    if not config.get("resume_from_last_repository"):
+        return 0
+    last_repository = (state or {}).get(LAST_SYNCED_REPOSITORY_KEY)
+    if last_repository not in repositories:
+        return 0
+    return repositories.index(last_repository) + 1
 
 
 def do_sync_all_installations(config, state, catalog):
