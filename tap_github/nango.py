@@ -12,12 +12,20 @@ NANGO_API_URL = "https://api.nango.dev"
 NANGO_REQUEST_TIMEOUT = 30
 NANGO_MAX_TRIES = 5
 NANGO_FORCE_REFRESH_RETRY_DELAY = 5
-NANGO_EXPIRES_AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 # The tap treats a Nango access token as stale this long before `expires_at`
 # (Nango itself refreshes within 15 minutes of expiry). A token handed back by
 # the no-force fallback must outlive this margin, otherwise every GitHub
 # request would re-run the failing forced refresh.
 NANGO_EXPIRY_MARGIN = timedelta(minutes=20)
+
+
+def parse_nango_expires_at(expires_at: str) -> datetime:
+    """Parse Nango's `expires_at` into a naive UTC datetime.
+
+    Nango returns it with or without fractional seconds
+    (`2026-12-05T21:47:08Z` or `2026-12-05T21:47:08.000Z`).
+    """
+    return singer.utils.strptime_to_utc(expires_at).replace(tzinfo=None)
 
 
 class NangoServerError(Exception):
@@ -102,8 +110,8 @@ def _outlives_margin(expires_at: Optional[str]) -> bool:
     if not expires_at:
         return True  # API key connections (github-pat) never expire
     try:
-        expiry = datetime.strptime(expires_at, NANGO_EXPIRES_AT_FORMAT)
-    except ValueError:
+        expiry = parse_nango_expires_at(expires_at)
+    except (ValueError, OverflowError):
         return False
     return expiry - NANGO_EXPIRY_MARGIN > datetime.utcnow()
 
