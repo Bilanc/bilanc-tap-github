@@ -20,9 +20,7 @@ def response(status, body=None, reason=None):
 
 
 def expires_in(**kwargs):
-    return (datetime.utcnow() + timedelta(**kwargs)).strftime(
-        nango.NANGO_EXPIRES_AT_FORMAT
-    )
+    return (datetime.utcnow() + timedelta(**kwargs)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def ok_response(token="new-token", expires_at=None):
@@ -243,6 +241,31 @@ class TestOutlivesMargin(unittest.TestCase):
         self.assertFalse(nango._outlives_margin(expires_in(minutes=19)))
         self.assertFalse(nango._outlives_margin(expires_in(minutes=-5)))
         self.assertFalse(nango._outlives_margin("not-a-date"))
+
+    def test_millisecond_expiry(self):
+        with_millis = lambda **kw: expires_in(**kw).replace("Z", ".000Z")
+        self.assertTrue(nango._outlives_margin(with_millis(minutes=21)))
+        self.assertFalse(nango._outlives_margin(with_millis(minutes=19)))
+
+
+class TestParseNangoExpiresAt(unittest.TestCase):
+    def test_accepts_with_and_without_fractional_seconds(self):
+        expected = datetime(2026, 12, 5, 21, 47, 8)
+        for value in (
+            "2026-12-05T21:47:08Z",
+            "2026-12-05T21:47:08.000Z",
+            "2026-12-05T21:47:08.000000Z",
+            "2026-12-05T21:47:08+00:00",
+        ):
+            self.assertEqual(nango.parse_nango_expires_at(value), expected)
+
+    def test_main_expiry_arithmetic_with_milliseconds(self):
+        # The startup path in `main()` that crashed on a millisecond expiry.
+        adjusted = (
+            nango.parse_nango_expires_at("2026-12-05T21:47:08.000Z")
+            - nango.NANGO_EXPIRY_MARGIN
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertEqual(adjusted, "2026-12-05T21:27:08Z")
 
 
 class TestNangoErrorDetails(unittest.TestCase):
