@@ -268,6 +268,21 @@ GITHUB_TOO_MANY_FILES_MESSAGE = "too many files changed"
 GITHUB_DIFF_TOO_SLOW_MESSAGE = "diff is taking too long to generate"
 
 
+def is_diff_not_available(details):
+    """True when a 422 body says GitHub could not produce the PR's diff."""
+    if not isinstance(details, dict):
+        return False
+    errors = details.get("errors")
+    if not isinstance(errors, list):
+        return False
+    return any(
+        isinstance(error, dict)
+        and error.get("field") == "diff"
+        and error.get("code") == "not_available"
+        for error in errors
+    )
+
+
 def raise_for_error(resp, source, remaining):
     error_code = resp.status_code
     try:
@@ -328,12 +343,14 @@ def raise_for_error(resp, source, remaining):
             and GITHUB_TOO_MANY_FILES_MESSAGE in str(details)
         ):
             return None
-        # List-pull-request-files refuses with "this diff is taking too long to
-        # generate" on PRs whose diff GitHub cannot compute. Drop only that PR's
-        # pull_request_files rows instead of failing the whole sync.
-        if (
-            source == "pull_request_files"
-            and GITHUB_DIFF_TOO_SLOW_MESSAGE in str(details)
+        # List-pull-request-files refuses on PRs whose diff GitHub cannot
+        # compute ("this diff is taking too long to generate", "there was a
+        # problem generating this diff", ...), all flagged diff/not_available.
+        # Drop only that PR's pull_request_files rows instead of failing the
+        # whole sync.
+        if source == "pull_request_files" and (
+            GITHUB_DIFF_TOO_SLOW_MESSAGE in str(details)
+            or is_diff_not_available(details)
         ):
             return None
         # GitHub also answers 422 when the query itself times out server-side

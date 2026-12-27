@@ -11,6 +11,13 @@ DIFF_TOO_SLOW_BODY = {
     "status": "422",
 }
 
+DIFF_MISSING_DATA_BODY = {
+    "message": "Sorry, there was a problem generating this diff. The repository may be missing relevant data.",
+    "errors": [{"resource": "PullRequest", "field": "diff", "code": "not_available"}],
+    "documentation_url": "https://docs.github.com/v3/pulls#diff-error",
+    "status": "422",
+}
+
 FILES_SCHEMA = {
     "type": "object",
     "properties": {
@@ -44,6 +51,18 @@ class TestRaiseForErrorDiffTooSlow422(unittest.TestCase):
         )
         self.assertIsNone(result)
 
+    def test_diff_missing_data_422_on_pr_files_is_skipped(self):
+        result = tap_github.raise_for_error(
+            Mockresponse(422, DIFF_MISSING_DATA_BODY), "pull_request_files", 4000
+        )
+        self.assertIsNone(result)
+
+    def test_diff_missing_data_422_on_other_source_still_unprocessable(self):
+        with self.assertRaises(tap_github.UnprocessableError):
+            tap_github.raise_for_error(
+                Mockresponse(422, DIFF_MISSING_DATA_BODY), "pull_requests", 4000
+            )
+
     def test_diff_too_slow_422_on_other_source_still_unprocessable(self):
         with self.assertRaises(tap_github.UnprocessableError):
             tap_github.raise_for_error(
@@ -68,6 +87,18 @@ class TestGetPullRequestFilesDiffTooSlow(unittest.TestCase):
         self, mocked_request, mocked_refresh, mocked_timeout, mocked_sleep
     ):
         mocked_request.return_value = Mockresponse(422, DIFF_TOO_SLOW_BODY)
+
+        files = list(
+            tap_github.get_pull_request_files(119, 1, FILES_SCHEMA, "org/repo", {}, [])
+        )
+
+        self.assertEqual(files, [])
+        self.assertEqual(mocked_request.call_count, 1)
+
+    def test_missing_data_diff_yields_nothing_without_retrying(
+        self, mocked_request, mocked_refresh, mocked_timeout, mocked_sleep
+    ):
+        mocked_request.return_value = Mockresponse(422, DIFF_MISSING_DATA_BODY)
 
         files = list(
             tap_github.get_pull_request_files(119, 1, FILES_SCHEMA, "org/repo", {}, [])
