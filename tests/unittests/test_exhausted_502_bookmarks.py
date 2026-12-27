@@ -87,7 +87,7 @@ class TestWorkflowRunsExhausted502(unittest.TestCase):
     MDATA = {"workflows": [], "workflow_runs": []}
 
     def test_failed_workflow_keeps_bookmark_and_others_still_sync(self, mocked_get, mocked_write):
-        def get(source, url, headers={}):
+        def get(source, url, headers={}, **kwargs):
             if source == "workflows":
                 return MockResponse({"workflows": [{"id": 1}, {"id": 2}]})
             if source == "workflow_run_details":
