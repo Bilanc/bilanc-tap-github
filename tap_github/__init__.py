@@ -4,6 +4,7 @@ import binascii
 import urllib.parse
 import json
 import collections
+import functools
 import time
 import requests
 import backoff
@@ -627,6 +628,35 @@ def authed_get_all_pages(source, url, headers={}, raise_on_server_error=False):
             url = r.links["next"]["url"]
         else:
             break
+
+
+def keep_bookmarks_on_bad_gateway(*stream_ids):
+    def decorator(sync_func):
+        @functools.wraps(sync_func)
+        def wrapper(schemas, repo_path, state, mdata, start_date):
+            previous = {
+                stream_id: bookmarks.get_bookmark(state, repo_path, stream_id)
+                for stream_id in stream_ids
+            }
+            try:
+                return sync_func(schemas, repo_path, state, mdata, start_date)
+            except BadGatewayError as e:
+                logger.warning(
+                    "Stopping %s for %s after exhausting retries on 502, keeping its previous bookmark: %s",
+                    stream_ids[0],
+                    repo_path,
+                    e,
+                )
+                for stream_id, bookmark in previous.items():
+                    if bookmark is not None:
+                        singer.write_bookmark(state, repo_path, stream_id, bookmark)
+                    else:
+                        bookmarks.clear_bookmark(state, repo_path, stream_id)
+                return state
+
+        return wrapper
+
+    return decorator
 
 
 def get_abs_path(path):
@@ -1826,6 +1856,14 @@ def get_all_releases(schemas, repo_path, state, mdata, _start_date):
     return state
 
 
+@keep_bookmarks_on_bad_gateway(
+    "pull_requests",
+    "reviews",
+    "review_comments",
+    "pr_commits",
+    "pull_request_details",
+    "pull_request_files",
+)
 def get_all_pull_requests(schemas, repo_path, state, mdata, start_date):
     """
     https://developer.github.com/v3/pulls/#list-pull-requests
@@ -1848,6 +1886,7 @@ def get_all_pull_requests(schemas, repo_path, state, mdata, start_date):
                 api_base_url + "/repos/{}/pulls?state=all&sort=updated&direction=desc&per_page=100".format(
                     repo_path
                 ),
+                raise_on_server_error=True,
             ):
                 pull_requests = response.json()
                 if not isinstance(pull_requests, list):
@@ -2295,6 +2334,7 @@ def get_all_commits(schema, repo_path, state, mdata, start_date):
     return state
 
 
+@keep_bookmarks_on_bad_gateway("issues")
 def get_all_issues(schema, repo_path, state, mdata, start_date):
     """
     https://developer.github.com/v3/issues/#list-issues-for-a-repository
@@ -2312,6 +2352,7 @@ def get_all_issues(schema, repo_path, state, mdata, start_date):
             api_base_url + "/repos/{}/issues?state=all&sort=updated&direction=asc{}&per_page=100".format(
                 repo_path, query_string
             ),
+            raise_on_server_error=True,
         ):
             issues = response.json()
             if not isinstance(issues, list):
@@ -2336,6 +2377,7 @@ def get_all_issues(schema, repo_path, state, mdata, start_date):
     return state
 
 
+@keep_bookmarks_on_bad_gateway("comments")
 def get_all_comments(schema, repo_path, state, mdata, start_date):
     """
     https://developer.github.com/v3/issues/comments/#list-comments-in-a-repository
@@ -2353,6 +2395,7 @@ def get_all_comments(schema, repo_path, state, mdata, start_date):
             api_base_url + "/repos/{}/issues/comments?sort=updated&direction=asc{}".format(
                 repo_path, query_string
             ),
+            raise_on_server_error=True,
         ):
             comments = response.json()
             if not isinstance(comments, list):
@@ -2441,6 +2484,7 @@ def get_all_deployments(schema, repo_path, state, mdata, _start_date):
     return state
 
 
+@keep_bookmarks_on_bad_gateway("workflow_runs", "workflow_run_jobs")
 def get_all_workflows(schemas, repo_path, state, mdata, start_date):
     """
     https://developer.github.com/v3/actions/workflows/#list-workflows
@@ -2458,12 +2502,14 @@ def get_all_workflows(schemas, repo_path, state, mdata, start_date):
     runs_bookmark_time = get_workflow_runs_bookmark_time(state, repo_path, start_date)
     runs_sync_started = singer.utils.now()
     synced_any_runs = False
+    all_runs_synced = True
 
     with metrics.record_counter("workflows") as counter:
         for response in authed_get_all_pages(
             "workflows",
             api_base_url + "/repos/{}/actions/workflows?sort=updated&direction=desc&per_page=100".format(repo_path),
             workflows_headers,
+            raise_on_server_error=True,
         ):
             if not response:
                 return state
@@ -2475,19 +2521,28 @@ def get_all_workflows(schemas, repo_path, state, mdata, start_date):
                 workflow["_sdc_repository"] = repo_path
                 if schemas.get("workflow_runs"):
                     synced_any_runs = True
-                    for workflow_run in get_workflow_runs_for_workflow(
-                        workflow_id,
-                        schemas,
-                        repo_path,
-                        state,
-                        mdata,
-                        start_date,
-                        bookmark_time=runs_bookmark_time,
-                    ):
-                        write_record(
-                            "workflow_runs",
-                            workflow_run,
-                            time_extracted=extraction_time,
+                    try:
+                        for workflow_run in get_workflow_runs_for_workflow(
+                            workflow_id,
+                            schemas,
+                            repo_path,
+                            state,
+                            mdata,
+                            start_date,
+                            bookmark_time=runs_bookmark_time,
+                        ):
+                            write_record(
+                                "workflow_runs",
+                                workflow_run,
+                                time_extracted=extraction_time,
+                            )
+                    except BadGatewayError as e:
+                        all_runs_synced = False
+                        logger.warning(
+                            "Stopping workflow_runs for workflow %s in %s after exhausting retries on 502: %s",
+                            workflow_id,
+                            repo_path,
+                            e,
                         )
                 with singer.Transformer() as transformer:
                     rec = transformer.transform(
@@ -2497,7 +2552,7 @@ def get_all_workflows(schemas, repo_path, state, mdata, start_date):
                 write_record("workflows", rec, time_extracted=extraction_time)
                 counter.increment()
 
-    if synced_any_runs:
+    if synced_any_runs and all_runs_synced:
         # Bookmark the moment this repo's sync STARTED, not finished: a run that
         # completed while we were paging is re-fetched next time (dedup'd on id)
         # rather than lost in the gap.
@@ -2538,6 +2593,7 @@ def get_workflow_runs_for_workflow(
                 repo_path, workflow_id
             ),
             workflow_runs_headers,
+            raise_on_server_error=True,
         ):
             workflow_runs = response.json()
             for run in workflow_runs.get("workflow_runs", []):
