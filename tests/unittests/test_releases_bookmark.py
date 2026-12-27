@@ -94,6 +94,18 @@ class TestReleasesBookmark(unittest.TestCase):
 
         self.assertEqual(self.sync([MockResponse([item])])[0], [1])
 
+    def test_every_page_is_read_when_any_release_lacks_updated_at(self):
+        unknown = release(2, OLD)
+        del unknown["updated_at"]
+        ids, calls, _ = self.sync(
+            [
+                MockResponse([release(3, OLD), unknown], more=True),
+                MockResponse([{**unknown, "id": 1}]),
+            ]
+        )
+
+        self.assertEqual((ids, calls), ([2, 1], 2))
+
     def test_exhausted_502_keeps_the_bookmark(self):
         ids, _, since = self.sync(
             [

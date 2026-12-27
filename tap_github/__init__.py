@@ -1870,7 +1870,9 @@ def get_all_releases(schemas, repo_path, state, mdata, _start_date):
                 counter.increment()
 
             if changed_since and releases and all(
-                release_changed_at(r) < changed_since - RELEASES_EDIT_WINDOW for r in releases
+                r.get("updated_at")
+                and release_changed_at(r) < changed_since - RELEASES_EDIT_WINDOW
+                for r in releases
             ):
                 break
 
