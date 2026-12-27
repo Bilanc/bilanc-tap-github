@@ -98,6 +98,10 @@ class TestAuthedGetRetriesTimeout422(unittest.TestCase):
 @mock.patch("tap_github.get_default_branch", return_value="main")
 @mock.patch("tap_github.authed_get")
 class TestCommitsServerErrorSkipsRepo(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch("tap_github.get_commit_lookups", return_value=({}, 0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_exhausted_server_error_skips_repo_without_bookmark(
         self, mocked_authed_get, mocked_branch, mocked_write_record

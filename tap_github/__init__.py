@@ -66,6 +66,8 @@ LARGE_PAGE_SIZE = 100
 SMALL_PAGE_SIZE = 25
 LARGE_PAGE_BAD_GATEWAY_TRIES = 3
 MAX_CHILD_RETRY_RUNS = 10
+COMMIT_LOOKUP_BATCH_SIZE = 25
+MIN_COMMIT_LOOKUP_BATCH_SIZE = 5
 PULL_REQUESTS_RETRY_KEY = "pull_requests_retry"
 WORKFLOW_RUN_JOBS_RETRY_KEY = "workflow_run_jobs_retry"
 
@@ -2295,9 +2297,96 @@ def get_commit_pull_request_ids(repo_path, sha):
         pulls = response.json()
         if isinstance(pulls, list):
             return [pr.get("id") for pr in pulls if pr.get("id") is not None]
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("Could not look up pull requests of commit %s in %s: %s", sha, repo_path, e)
     return []
+
+
+def graphql_url():
+    if api_base_url.endswith("/api/v3"):
+        return api_base_url[: -len("/v3")] + "/graphql"
+    return api_base_url + "/graphql"
+
+
+def query_commit_lookups(repo_path, shas):
+    owner, name = repo_path.split("/", 1)
+    commits = " ".join(
+        "c{}: object(oid: {}) {{ ...lookup }}".format(index, json.dumps(sha))
+        for index, sha in enumerate(shas)
+    )
+    query = """
+        query($owner: String!, $name: String!) {
+          repository(owner: $owner, name: $name) { %s }
+        }
+        fragment lookup on Commit {
+          additions
+          deletions
+          associatedPullRequests(first: 100) { nodes { fullDatabaseId } }
+        }
+    """ % commits
+    refresh_token_if_expired()
+    with metrics.http_request_timer("commit_lookups") as timer:
+        resp = session.request(
+            method="post",
+            url=graphql_url(),
+            json={"query": query, "variables": {"owner": owner, "name": name}},
+            timeout=get_request_timeout(),
+        )
+        timer.tags[metrics.Tag.http_status_code] = resp.status_code
+    if resp.status_code >= 500:
+        raise RetriableServerError("HTTP {} from GraphQL".format(resp.status_code))
+    if resp.status_code != 200:
+        raise GithubException("HTTP {} from GraphQL".format(resp.status_code))
+    try:
+        body = resp.json()
+    except ValueError as e:
+        raise RetriableServerError("Non-JSON body from GraphQL") from e
+
+    repository = (body.get("data") or {}).get("repository")
+    if repository is None:
+        errors = body.get("errors") or []
+        message = "GraphQL returned no repository: {}".format(errors)
+        if any(error.get("type") for error in errors) or "extensions" in str(errors):
+            raise GithubException(message)
+        raise RetriableServerError(message)
+
+    lookups = {}
+    for index, sha in enumerate(shas):
+        commit = repository.get("c{}".format(index)) or {}
+        pull_requests = (commit.get("associatedPullRequests") or {}).get("nodes")
+        additions, deletions = commit.get("additions"), commit.get("deletions")
+        if pull_requests is None or None in pull_requests or None in (additions, deletions):
+            continue
+        lookups[sha] = {
+            "stats": {
+                "additions": additions,
+                "deletions": deletions,
+                "total": additions + deletions,
+            },
+            "pull_request_ids": [int(pr["fullDatabaseId"]) for pr in pull_requests],
+        }
+    return lookups
+
+
+def get_commit_lookups(repo_path, shas, batch_size):
+    lookups = {}
+    index = 0
+    while batch_size and index < len(shas):
+        batch = shas[index : index + batch_size]
+        try:
+            lookups.update(query_commit_lookups(repo_path, batch))
+        except (RetriableServerError, requests.RequestException) as e:
+            logger.warning(
+                "GraphQL lookup of %s commits failed for %s: %s", len(batch), repo_path, e
+            )
+            if batch_size > MIN_COMMIT_LOOKUP_BATCH_SIZE:
+                batch_size = max(batch_size // 2, MIN_COMMIT_LOOKUP_BATCH_SIZE)
+                continue
+        except GithubException as e:
+            logger.warning("Using REST for commit lookups in %s: %s", repo_path, e)
+            batch_size = 0
+        index += len(batch)
+    return lookups, batch_size
 
 
 def get_all_commits(schema, repo_path, state, mdata, start_date):
@@ -2313,6 +2402,7 @@ def get_all_commits(schema, repo_path, state, mdata, start_date):
 
     default_branch = get_default_branch(repo_path)
     previous_bookmark = bookmarks.get_bookmark(state, repo_path, "commits")
+    batch_size = COMMIT_LOOKUP_BATCH_SIZE
 
     try:
         with metrics.record_counter("commits") as counter:
@@ -2328,13 +2418,22 @@ def get_all_commits(schema, repo_path, state, mdata, start_date):
                     logger.warning("Expected list of commits but got %s, skipping", type(commits).__name__)
                     continue
                 extraction_time = singer.utils.now()
+                lookups, batch_size = get_commit_lookups(
+                    repo_path, [commit["sha"] for commit in commits], batch_size
+                )
                 for commit in commits:
                     commit["_sdc_repository"] = repo_path
                     sha = commit.get("sha")
-                    commit["pull_request_ids"] = get_commit_pull_request_ids(
-                        repo_path, sha
-                    )
-                    if (repo_path, sha) in _commit_stats_cache:
+                    lookup = lookups.get(sha)
+                    if lookup:
+                        commit["pull_request_ids"] = lookup["pull_request_ids"]
+                    else:
+                        commit["pull_request_ids"] = get_commit_pull_request_ids(
+                            repo_path, sha
+                        )
+                    if lookup:
+                        commit["stats"] = lookup["stats"]
+                    elif (repo_path, sha) in _commit_stats_cache:
                         commit["stats"] = _commit_stats_cache[(repo_path, sha)]
                     else:
                         for detail_response in authed_get_all_pages(
