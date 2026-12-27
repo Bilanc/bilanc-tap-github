@@ -62,8 +62,6 @@ _commit_stats_cache: Dict[Tuple[str, str], Optional[dict]] = {}
 # set default timeout of 300 seconds
 REQUEST_TIMEOUT = 300
 MAX_THROTTLE_ATTEMPTS = 5
-RELEASES_OVERLAP = timedelta(days=1)
-RELEASES_EDIT_WINDOW = timedelta(days=180)
 
 REQUIRED_CONFIG_KEYS = ["start_date"]
 
@@ -1824,6 +1822,10 @@ def get_all_project_columns(project_id, schemas, repo_path, state, mdata, start_
                 yield rec
 
     return state
+
+
+RELEASES_OVERLAP = timedelta(days=1)
+RELEASES_EDIT_WINDOW = timedelta(days=180)
 
 
 def release_changed_at(release):
