@@ -68,6 +68,9 @@ LARGE_PAGE_BAD_GATEWAY_TRIES = 3
 MAX_CHILD_RETRY_RUNS = 10
 COMMIT_LOOKUP_BATCH_SIZE = 25
 MIN_COMMIT_LOOKUP_BATCH_SIZE = 5
+MAX_LISTED_WORKFLOW_RUNS = 40000
+WORKFLOW_RUNS_LOOKBACK = timedelta(days=3)
+WORKFLOW_RUNS_HEADERS = {"Accept": "application/vnd.github.v3.json"}
 PULL_REQUESTS_RETRY_KEY = "pull_requests_retry"
 WORKFLOW_RUN_JOBS_RETRY_KEY = "workflow_run_jobs_retry"
 
@@ -2701,17 +2704,9 @@ def get_all_workflows(schemas, repo_path, state, mdata, start_date):
 
     workflows_headers = {"Accept": "application/vnd.github.v3.json"}
 
-    # The workflow_runs bookmark is ONE value per repo, shared by every workflow
-    # in it. Resolve it once, before the workflow loop, and only advance it after
-    # every workflow has been walked. Reading it per workflow and advancing it
-    # per record (the previous behaviour) meant the first workflow in the loop
-    # got a full incremental pull and every later workflow saw a bookmark of
-    # "now", stopping on its first page -- so ~1% of runs were captured for all
-    # but the most recently updated workflow in each repo.
     runs_bookmark_time = get_workflow_runs_bookmark_time(state, repo_path, start_date)
     runs_sync_started = singer.utils.now()
-    synced_any_runs = False
-    all_runs_synced = True
+    workflow_ids = []
 
     already_counted = set()
 
@@ -2733,34 +2728,8 @@ def get_all_workflows(schemas, repo_path, state, mdata, start_date):
             workflows = response.json()
             extraction_time = singer.utils.now()
             for workflow in workflows.get("workflows", []):
-                workflow_id = workflow["id"]
+                workflow_ids.append(workflow["id"])
                 workflow["_sdc_repository"] = repo_path
-                if schemas.get("workflow_runs"):
-                    synced_any_runs = True
-                    try:
-                        for workflow_run in get_workflow_runs_for_workflow(
-                            workflow_id,
-                            schemas,
-                            repo_path,
-                            state,
-                            mdata,
-                            start_date,
-                            bookmark_time=runs_bookmark_time,
-                            already_counted=already_counted,
-                        ):
-                            write_record(
-                                "workflow_runs",
-                                workflow_run,
-                                time_extracted=extraction_time,
-                            )
-                    except BadGatewayError as e:
-                        all_runs_synced = False
-                        logger.warning(
-                            "Stopping workflow_runs for workflow %s in %s after exhausting retries on 502: %s",
-                            workflow_id,
-                            repo_path,
-                            e,
-                        )
                 with singer.Transformer() as transformer:
                     rec = transformer.transform(
                         workflow, schemas["workflows"], metadata=metadata.to_map(mdata["workflows"])
@@ -2769,7 +2738,11 @@ def get_all_workflows(schemas, repo_path, state, mdata, start_date):
                 write_record("workflows", rec, time_extracted=extraction_time)
                 counter.increment()
 
-    if synced_any_runs and all_runs_synced:
+    if workflow_ids and schemas.get("workflow_runs"):
+        for workflow_run in get_workflow_runs(
+            workflow_ids, schemas, repo_path, state, mdata, runs_bookmark_time, already_counted
+        ):
+            write_record("workflow_runs", workflow_run, time_extracted=singer.utils.now())
         # Bookmark the moment this repo's sync STARTED, not finished: a run that
         # completed while we were paging is re-fetched next time (dedup'd on id)
         # rather than lost in the gap.
@@ -2793,65 +2766,96 @@ def get_workflow_runs_bookmark_time(state, repo_path, start_date):
     return 0
 
 
-def get_workflow_runs_for_workflow(
-    workflow_id, schemas, repo_path, state, mdata, start_date, bookmark_time=None, already_counted=()
+def get_workflow_runs(
+    workflow_ids, schemas, repo_path, state, mdata, bookmark_time, already_counted
 ):
-    # The caller (get_all_workflows) resolves the repo-wide bookmark once and
-    # passes it in so every workflow in the repo is cut off at the same instant.
-    # Falling back to a lookup here keeps direct callers working.
-    if bookmark_time is None:
-        bookmark_time = get_workflow_runs_bookmark_time(state, repo_path, start_date)
-
-    workflow_runs_headers = {"Accept": "application/vnd.github.v3.json"}
+    seen_run_ids = set()
     with metrics.record_counter("workflow_runs") as counter:
-        for response in authed_get_all_pages(
-            "workflow_runs",
-            api_base_url + "/repos/{}/actions/workflows/{}/runs?sort=updated&direction=desc&per_page=100".format(
-                repo_path, workflow_id
-            ),
-            workflow_runs_headers,
-            raise_on_server_error=True,
-            shrink_on_bad_gateway=True,
-        ):
-            workflow_runs = response.json()
-            for run in workflow_runs.get("workflow_runs", []):
-                if (
-                    bookmark_time
-                    and singer.utils.strptime_to_utc(run.get("updated_at"))
-                    < bookmark_time
-                    ):
-                    return state
-                run_id = run["id"]
-                if schemas.get("workflow_run_jobs"):
-                    sync_jobs_for_workflow_run(
-                        run_id, schemas, repo_path, state, mdata, already_counted
-                    )
-                run["_sdc_repository"] = repo_path
-                actor = run.get("actor") or {}
-                run["actor_id"] = actor.get("id")
-                run["actor_login"] = actor.get("login")
-                run["actor_type"] = actor.get("type")
-                run["pull_request_ids"] = [pr["id"] for pr in (run.get("pull_requests") or []) if pr.get("id")]
-                head_commit = run.get("head_commit") or {}
-                run["head_commit_id"] = head_commit.get("id")
-                run["head_commit_message"] = head_commit.get("message")
-                run["head_commit_timestamp"] = head_commit.get("timestamp")
-                timing = authed_get("workflow_run_details", f"{run['url']}/timing", workflow_runs_headers)
-                timing_json = timing.json()
-                run["run_duration_ms"] = timing_json.get("run_duration_ms")
-                billable = timing_json.get("billable") or {}
-                run["ubuntu_run_duration_ms"] = (billable.get("UBUNTU") or {}).get("total_ms")
-                run["windows_run_duration_ms"] = (billable.get("WINDOWS") or {}).get("total_ms")
-                run["macos_run_duration_ms"] = (billable.get("MACOS") or {}).get("total_ms")
-                add_insert_timestamp(run)
-                with singer.Transformer() as transformer:
-                    rec = transformer.transform(
-                        run, schemas["workflow_runs"], metadata=metadata.to_map(mdata["workflow_runs"])
-                    )
-                yield rec
-                counter.increment()
+        for run in list_workflow_runs(workflow_ids, repo_path, bookmark_time):
+            if run["id"] in seen_run_ids:
+                continue
+            seen_run_ids.add(run["id"])
+            if bookmark_time and singer.utils.strptime_to_utc(run["updated_at"]) < bookmark_time:
+                continue
+            yield build_workflow_run(run, schemas, repo_path, state, mdata, already_counted)
+            counter.increment()
 
-        return state
+
+def list_workflow_runs(workflow_ids, repo_path, bookmark_time):
+    listed = 0
+    total = 0
+    for page in get_workflow_run_pages("/repos/{}/actions/runs".format(repo_path)):
+        runs = page.get("workflow_runs", [])
+        yield from runs
+        listed += len(runs)
+        total = page.get("total_count", 0)
+        if is_before_lookback(runs, bookmark_time):
+            return
+
+    if listed >= total and total < MAX_LISTED_WORKFLOW_RUNS:
+        return
+
+    logger.info(
+        "GitHub listed %s of %s workflow runs for %s, reading them per workflow",
+        listed,
+        total,
+        repo_path,
+    )
+    for workflow_id in workflow_ids:
+        for page in get_workflow_run_pages(
+            "/repos/{}/actions/workflows/{}/runs".format(repo_path, workflow_id)
+        ):
+            runs = page.get("workflow_runs", [])
+            yield from runs
+            if is_before_lookback(runs, bookmark_time):
+                break
+
+
+def is_before_lookback(runs, bookmark_time):
+    return bool(
+        bookmark_time
+        and runs
+        and singer.utils.strptime_to_utc(runs[-1]["created_at"])
+        < bookmark_time - WORKFLOW_RUNS_LOOKBACK
+    )
+
+
+def get_workflow_run_pages(path):
+    for response in authed_get_all_pages(
+        "workflow_runs",
+        api_base_url + path + "?per_page=100",
+        WORKFLOW_RUNS_HEADERS,
+        raise_on_server_error=True,
+        shrink_on_bad_gateway=True,
+    ):
+        yield response.json()
+
+
+def build_workflow_run(run, schemas, repo_path, state, mdata, already_counted):
+    if schemas.get("workflow_run_jobs"):
+        sync_jobs_for_workflow_run(run["id"], schemas, repo_path, state, mdata, already_counted)
+    run["_sdc_repository"] = repo_path
+    actor = run.get("actor") or {}
+    run["actor_id"] = actor.get("id")
+    run["actor_login"] = actor.get("login")
+    run["actor_type"] = actor.get("type")
+    run["pull_request_ids"] = [pr["id"] for pr in (run.get("pull_requests") or []) if pr.get("id")]
+    head_commit = run.get("head_commit") or {}
+    run["head_commit_id"] = head_commit.get("id")
+    run["head_commit_message"] = head_commit.get("message")
+    run["head_commit_timestamp"] = head_commit.get("timestamp")
+    timing = authed_get("workflow_run_details", f"{run['url']}/timing", WORKFLOW_RUNS_HEADERS)
+    timing_json = timing.json()
+    run["run_duration_ms"] = timing_json.get("run_duration_ms")
+    billable = timing_json.get("billable") or {}
+    run["ubuntu_run_duration_ms"] = (billable.get("UBUNTU") or {}).get("total_ms")
+    run["windows_run_duration_ms"] = (billable.get("WINDOWS") or {}).get("total_ms")
+    run["macos_run_duration_ms"] = (billable.get("MACOS") or {}).get("total_ms")
+    add_insert_timestamp(run)
+    with singer.Transformer() as transformer:
+        return transformer.transform(
+            run, schemas["workflow_runs"], metadata=metadata.to_map(mdata["workflow_runs"])
+        )
 
 
 def sync_jobs_for_workflow_run(run_id, schemas, repo_path, state, mdata, already_counted=()):

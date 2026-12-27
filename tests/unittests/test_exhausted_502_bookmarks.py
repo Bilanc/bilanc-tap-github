@@ -86,29 +86,25 @@ class TestWorkflowRunsExhausted502(unittest.TestCase):
     SCHEMAS = {"workflows": {"type": "object"}, "workflow_runs": {"type": "object"}}
     MDATA = {"workflows": [], "workflow_runs": []}
 
-    def test_failed_workflow_keeps_bookmark_and_others_still_sync(self, mocked_get, mocked_write):
-        def get(source, url, headers={}, **kwargs):
-            if source == "workflows":
-                return MockResponse({"workflows": [{"id": 1}, {"id": 2}]})
-            if source == "workflow_run_details":
-                return MockResponse({})
-            if "/workflows/1/" in url:
-                raise bad_gateway()
-            return MockResponse({"workflow_runs": [{"id": 20, "updated_at": UPDATED, "url": "u"}]})
-
-        mocked_get.side_effect = get
+    def test_failed_runs_page_keeps_bookmark_and_earlier_runs(self, mocked_get, mocked_write):
+        run = {"id": 20, "created_at": UPDATED, "updated_at": UPDATED, "url": "u"}
+        mocked_get.side_effect = [
+            MockResponse({"workflows": [{"id": 1}]}),
+            MockResponse({"total_count": 2, "workflow_runs": [run]}, NEXT),
+            MockResponse({}),
+            bad_gateway(),
+        ]
         state = tap_github.get_all_workflows(
             self.SCHEMAS, REPO, old_state("workflow_runs"), self.MDATA, START_DATE
         )
 
         written = [call.args[0] for call in mocked_write.call_args_list]
-        self.assertEqual(written, ["workflows", "workflow_runs", "workflows"])
+        self.assertEqual(written, ["workflows", "workflow_runs"])
         self.assertEqual(state, old_state("workflow_runs"))
 
     def test_failed_workflow_list_keeps_bookmark(self, mocked_get, mocked_write):
         mocked_get.side_effect = [
             MockResponse({"workflows": [{"id": 1}]}, NEXT),
-            MockResponse({"workflow_runs": []}),
             bad_gateway(),
         ]
         state = tap_github.get_all_workflows(

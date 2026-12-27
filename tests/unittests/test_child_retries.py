@@ -62,8 +62,10 @@ class FakeGithub:
                 "/repos/org/repo/commits/bbb": {"files": [], "stats": {}},
                 "/repos/org/repo/pulls/7/files": [{"sha": "f"}],
                 "/repos/org/repo/actions/workflows": {"workflows": [{"id": 1}]},
-                "/repos/org/repo/actions/workflows/1/runs": {
-                    "workflow_runs": [{"id": 9, "updated_at": UPDATED, "url": "u"}]
+                "/repos/org/repo/actions/runs": {
+                    "workflow_runs": [
+                        {"id": 9, "created_at": UPDATED, "updated_at": UPDATED, "url": "u"}
+                    ]
                     if self.list_runs
                     else []
                 },
@@ -237,7 +239,7 @@ class TestWorkflowRunJobRetries(unittest.TestCase):
     def test_failed_jobs_are_recorded_then_reloaded(self):
         state, written = sync_runs({}, FakeGithub(failing=["/runs/9/jobs"]))
 
-        self.assertEqual(written, ["workflow_runs", "workflows"])
+        self.assertEqual(written, ["workflows", "workflow_runs"])
         self.assertEqual(
             retries(state, self.KEY), {"9": {"id": 9, "streams": {"workflow_run_jobs": 1}}}
         )
