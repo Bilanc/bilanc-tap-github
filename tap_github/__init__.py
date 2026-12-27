@@ -2420,7 +2420,7 @@ def get_all_deployments(schema, repo_path, state, mdata, _start_date):
     with metrics.record_counter("deployments") as counter:
         for response in authed_get_all_pages(
             "deployments",
-            api_base_url + "/repos/{}/deployments".format(repo_path),
+            api_base_url + "/repos/{}/deployments?per_page=100".format(repo_path),
             deployments_headers,
         ):
             deployments = response.json()
@@ -3010,6 +3010,7 @@ SUB_STREAMS = {
 }
 
 LAST_SYNCED_REPOSITORY_KEY = "last_synced_repository"
+STREAM_CHECKPOINT_SECONDS = 60
 
 RUN_ONCE_STREAMS = {
     "teams",
@@ -3109,6 +3110,7 @@ def do_sync(config, state, catalog, skip_state_init=False):
                 # get sync function and any sub streams
                 sync_func = SYNC_FUNCTIONS[stream_id]
                 sub_stream_ids = SUB_STREAMS.get(stream_id, None)
+                stream_started_at = time.monotonic()
 
                 # sync stream
                 if not sub_stream_ids:
@@ -3138,10 +3140,14 @@ def do_sync(config, state, catalog, skip_state_init=False):
                         stream_schemas, repo, state, stream_mdata, start_date
                     )
 
+                if time.monotonic() - stream_started_at >= STREAM_CHECKPOINT_SECONDS:
+                    singer.write_state(state)
+
         if repo:
             state[LAST_SYNCED_REPOSITORY_KEY] = repo
 
-        # Emit state once per repo rather than after every stream. The state
+        # Emit state once per repo, plus after any stream that ran for at least
+        # STREAM_CHECKPOINT_SECONDS, rather than after every stream. The state
         # dict accumulates a bookmark for every (repo, stream) pair and only
         # grows, so writing it inside the stream loop re-serialised the whole
         # (ever-growing) map N*S times, producing quadratic output. Per-repo
