@@ -292,7 +292,9 @@ class TestBookmarkIsTheStreamStart(unittest.TestCase):
 
                 with mock.patch("tap_github.singer.utils.now", side_effect=lambda: clock[0]), mock.patch(
                     "tap_github.authed_get", side_effect=get
-                ), mock.patch("tap_github.write_record") as write:
+                ), mock.patch("tap_github.get_commit_lookups", return_value=({}, 0)), mock.patch(
+                    "tap_github.write_record"
+                ) as write:
                     state = func(schema, REPO, {}, mdata, START_DATE)
 
                 self.assertEqual(write.call_count, 1)
