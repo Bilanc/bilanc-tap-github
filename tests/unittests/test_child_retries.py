@@ -170,6 +170,22 @@ class TestPullRequestRetries(unittest.TestCase):
 
         self.assertEqual(retries(state, self.KEY)["7"]["streams"], {"reviews": 2})
 
+    def test_scan_failure_after_a_successful_retry_is_recorded(self):
+        github = FakeGithub()
+        reviews = []
+
+        def get(source, url, headers={}, **kwargs):
+            if source == "reviews":
+                reviews.append(url)
+                if len(reviews) > 1:
+                    raise tap_github.BadGatewayError("502")
+            return github(source, url, headers, **kwargs)
+
+        state, _ = sync_prs(self.pending(failures=4), get)
+
+        self.assertGreater(len(reviews), 1)
+        self.assertEqual(retries(state, self.KEY)["7"]["streams"], {"reviews": 1})
+
     def test_scan_does_not_restart_an_exhausted_retry(self):
         state, _ = sync_prs(
             self.pending(tap_github.MAX_CHILD_RETRY_RUNS), FakeGithub(failing=["/pulls/7/reviews"])
@@ -235,6 +251,24 @@ class TestWorkflowRunJobRetries(unittest.TestCase):
 
         self.assertEqual(written, ["workflow_run_jobs", "workflows"])
         self.assertNotIn(self.KEY, state["bookmarks"][REPO])
+
+
+    def test_scan_failure_after_a_successful_retry_is_recorded(self):
+        github = FakeGithub()
+        jobs = []
+
+        def get(source, url, headers={}, **kwargs):
+            if source == "workflow_run_jobs":
+                jobs.append(url)
+                if len(jobs) > 1:
+                    raise tap_github.BadGatewayError("502")
+            return github(source, url, headers, **kwargs)
+
+        pending = {"9": {"id": 9, "streams": {"workflow_run_jobs": 4}}}
+        state, _ = sync_runs({"bookmarks": {REPO: {self.KEY: pending}}}, get)
+
+        self.assertGreater(len(jobs), 1)
+        self.assertEqual(retries(state, self.KEY)["9"]["streams"], {"workflow_run_jobs": 1})
 
 
 class TestBookmarkIsTheStreamStart(unittest.TestCase):

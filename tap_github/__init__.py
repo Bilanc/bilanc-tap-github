@@ -1953,13 +1953,13 @@ def get_all_pull_requests(schemas, repo_path, state, mdata, start_date):
         bookmark_time = 0
     sync_start_time = singer.utils.now()
 
-    retried = set()
+    already_counted = set()
     for pr_num, retry in get_child_retries(state, repo_path, PULL_REQUESTS_RETRY_KEY).items():
         stream_ids = [stream_id for stream_id in retry["streams"] if schemas.get(stream_id)]
-        sync_pull_request_children(
+        failed = sync_pull_request_children(
             pr_num, retry["id"], stream_ids, schemas, repo_path, state, mdata, sync_start_time
         )
-        retried.update((pr_num, stream_id) for stream_id in stream_ids)
+        already_counted.update((pr_num, stream_id) for stream_id in failed)
 
     with metrics.record_counter("pull_requests") as counter:
         for response in authed_get_all_pages(
@@ -1988,7 +1988,7 @@ def get_all_pull_requests(schemas, repo_path, state, mdata, start_date):
                     return state
 
                 sync_pull_request(
-                    pr, schemas, repo_path, state, mdata, extraction_time, retried
+                    pr, schemas, repo_path, state, mdata, extraction_time, already_counted
                 )
                 singer.write_bookmark(
                     state,
@@ -2001,7 +2001,7 @@ def get_all_pull_requests(schemas, repo_path, state, mdata, start_date):
     return state
 
 
-def sync_pull_request(pr, schemas, repo_path, state, mdata, extraction_time, retried=()):
+def sync_pull_request(pr, schemas, repo_path, state, mdata, extraction_time, already_counted=()):
     pr["_sdc_repository"] = repo_path
 
     try:
@@ -2025,13 +2025,14 @@ def sync_pull_request(pr, schemas, repo_path, state, mdata, extraction_time, ret
         and (stream_id != "pull_request_files" or pr.get("state") == "closed")
     ]
     sync_pull_request_children(
-        pr.get("number"), pr.get("id"), stream_ids, schemas, repo_path, state, mdata, extraction_time, retried
+        pr.get("number"), pr.get("id"), stream_ids, schemas, repo_path, state, mdata, extraction_time, already_counted
     )
 
 
 def sync_pull_request_children(
-    pr_num, pr_id, stream_ids, schemas, repo_path, state, mdata, extraction_time, retried=()
+    pr_num, pr_id, stream_ids, schemas, repo_path, state, mdata, extraction_time, already_counted=()
 ):
+    failed = []
     for stream_id in stream_ids:
         complete = True
         try:
@@ -2043,6 +2044,7 @@ def sync_pull_request_children(
                     counter.increment()
         except BadGatewayError as e:
             complete = False
+            failed.append(stream_id)
             logger.warning(
                 "Will retry %s for PR %s in %s on the next run after repeated 502s: %s",
                 stream_id,
@@ -2051,8 +2053,9 @@ def sync_pull_request_children(
                 e,
             )
         record_child_result(
-            state, repo_path, PULL_REQUESTS_RETRY_KEY, pr_num, pr_id, stream_id, complete, retried
+            state, repo_path, PULL_REQUESTS_RETRY_KEY, pr_num, pr_id, stream_id, complete, already_counted
         )
+    return failed
 
 
 def get_pull_request_child_records(stream_id, pr_num, pr_id, schema, repo_path, state, mdata):
@@ -2648,12 +2651,12 @@ def get_all_workflows(schemas, repo_path, state, mdata, start_date):
     synced_any_runs = False
     all_runs_synced = True
 
-    retried = set()
+    already_counted = set()
 
     if schemas.get("workflow_run_jobs"):
         for run_id in get_child_retries(state, repo_path, WORKFLOW_RUN_JOBS_RETRY_KEY):
-            sync_jobs_for_workflow_run(run_id, schemas, repo_path, state, mdata)
-            retried.add((run_id, "workflow_run_jobs"))
+            if not sync_jobs_for_workflow_run(run_id, schemas, repo_path, state, mdata):
+                already_counted.add((run_id, "workflow_run_jobs"))
 
     with metrics.record_counter("workflows") as counter:
         for response in authed_get_all_pages(
@@ -2681,7 +2684,7 @@ def get_all_workflows(schemas, repo_path, state, mdata, start_date):
                             mdata,
                             start_date,
                             bookmark_time=runs_bookmark_time,
-                            retried=retried,
+                            already_counted=already_counted,
                         ):
                             write_record(
                                 "workflow_runs",
@@ -2729,7 +2732,7 @@ def get_workflow_runs_bookmark_time(state, repo_path, start_date):
 
 
 def get_workflow_runs_for_workflow(
-    workflow_id, schemas, repo_path, state, mdata, start_date, bookmark_time=None, retried=()
+    workflow_id, schemas, repo_path, state, mdata, start_date, bookmark_time=None, already_counted=()
 ):
     # The caller (get_all_workflows) resolves the repo-wide bookmark once and
     # passes it in so every workflow in the repo is cut off at the same instant.
@@ -2759,7 +2762,7 @@ def get_workflow_runs_for_workflow(
                 run_id = run["id"]
                 if schemas.get("workflow_run_jobs"):
                     sync_jobs_for_workflow_run(
-                        run_id, schemas, repo_path, state, mdata, retried
+                        run_id, schemas, repo_path, state, mdata, already_counted
                     )
                 run["_sdc_repository"] = repo_path
                 actor = run.get("actor") or {}
@@ -2789,7 +2792,7 @@ def get_workflow_runs_for_workflow(
         return state
 
 
-def sync_jobs_for_workflow_run(run_id, schemas, repo_path, state, mdata, retried=()):
+def sync_jobs_for_workflow_run(run_id, schemas, repo_path, state, mdata, already_counted=()):
     complete = True
     try:
         for job in get_jobs_for_workflow_run(
@@ -2812,8 +2815,9 @@ def sync_jobs_for_workflow_run(run_id, schemas, repo_path, state, mdata, retried
         run_id,
         "workflow_run_jobs",
         complete,
-        retried,
+        already_counted,
     )
+    return complete
 
 
 def get_jobs_for_workflow_run(run_id, schema, repo_path, state, mdata):

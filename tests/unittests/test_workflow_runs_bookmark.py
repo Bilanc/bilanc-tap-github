@@ -41,7 +41,7 @@ class TestWorkflowRunsBookmark(unittest.TestCase):
         }
         seen_cutoffs = []
 
-        def fake_runs(workflow_id, schemas, repo_path, st, mdata, start_date, bookmark_time=None, retried=()):
+        def fake_runs(workflow_id, schemas, repo_path, st, mdata, start_date, bookmark_time=None, already_counted=()):
             seen_cutoffs.append(bookmark_time)
             yield {"id": workflow_id * 10}
 
