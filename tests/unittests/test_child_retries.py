@@ -108,20 +108,24 @@ class TestPullRequestRetries(unittest.TestCase):
                 state, written = sync_prs({}, FakeGithub(failing=[path]))
 
                 self.assertEqual(set(written), set(PR_STREAMS) - {failed})
-                self.assertEqual(retries(state, self.KEY), {"7": 1})
+                self.assertEqual(
+                    retries(state, self.KEY), {"7": {"id": 70, "streams": {failed: 1}}}
+                )
                 self.assertIn("since", state["bookmarks"][REPO]["pull_requests"])
 
     def test_one_failed_commit_does_not_drop_the_others(self):
         state, written = sync_prs({}, FakeGithub(failing=["/commits/aaa"]))
 
         self.assertEqual(written.count("pr_commits"), 1)
-        self.assertEqual(retries(state, self.KEY), {"7": 1})
+        self.assertEqual(
+            retries(state, self.KEY), {"7": {"id": 70, "streams": {"pr_commits": 1}}}
+        )
 
-    def test_next_run_reloads_the_pull_request_and_clears_the_retry(self):
+    def test_next_run_reloads_only_the_failed_stream_and_clears_the_retry(self):
         state, _ = sync_prs({}, FakeGithub(failing=["/pulls/7/reviews"]))
         state, written = sync_prs(state, FakeGithub(list_prs=False))
 
-        self.assertEqual(set(written), set(PR_STREAMS))
+        self.assertEqual(written, ["reviews"])
         self.assertNotIn(self.KEY, state["bookmarks"][REPO])
 
     def test_repeated_failure_stops_after_the_limit(self):
@@ -129,22 +133,62 @@ class TestPullRequestRetries(unittest.TestCase):
         github = FakeGithub(failing=["/pulls/7/reviews"], list_prs=False)
         for _ in range(tap_github.MAX_CHILD_RETRY_RUNS - 1):
             state, _ = sync_prs(state, github)
-        self.assertEqual(retries(state, self.KEY), {"7": tap_github.MAX_CHILD_RETRY_RUNS})
+        self.assertEqual(
+            retries(state, self.KEY)["7"]["streams"], {"reviews": tap_github.MAX_CHILD_RETRY_RUNS}
+        )
 
         state, _ = sync_prs(state, github)
         self.assertEqual(retries(state, self.KEY), {})
 
+    def pending(self, failures=1):
+        return {
+            "bookmarks": {
+                REPO: {self.KEY: {"7": {"id": 70, "streams": {"reviews": failures}}}}
+            }
+        }
+
     def test_deleted_pull_request_is_dropped_from_retries(self):
-        state = {"bookmarks": {REPO: {self.KEY: {"8": 1}}}}
         with mock.patch(
             "tap_github.authed_get",
-            side_effect=lambda source, url, headers={}, **kwargs: MockResponse({}, 404)
-            if url.endswith("/pulls/8")
-            else MockResponse([]),
+            side_effect=lambda source, url, headers={}, **kwargs: MockResponse({}, 404),
         ):
-            state = tap_github.get_all_pull_requests(PR_SCHEMAS, REPO, state, PR_MDATA, START_DATE)
+            state = tap_github.get_all_pull_requests(
+                PR_SCHEMAS, REPO, self.pending(), PR_MDATA, START_DATE
+            )
 
         self.assertEqual(retries(state, self.KEY), {})
+
+    def test_retry_does_not_need_the_pull_request_details(self):
+        github = FakeGithub(list_prs=False)
+        _, written = sync_prs(self.pending(), github)
+
+        self.assertEqual(written, ["reviews"])
+        self.assertNotIn("/repos/org/repo/pulls/7", github.urls)
+
+    def test_retry_and_scan_in_one_run_count_once(self):
+        state, _ = sync_prs(self.pending(), FakeGithub(failing=["/pulls/7/reviews"]))
+
+        self.assertEqual(retries(state, self.KEY)["7"]["streams"], {"reviews": 2})
+
+    def test_scan_does_not_restart_an_exhausted_retry(self):
+        state, _ = sync_prs(
+            self.pending(tap_github.MAX_CHILD_RETRY_RUNS), FakeGithub(failing=["/pulls/7/reviews"])
+        )
+
+        self.assertEqual(retries(state, self.KEY), {})
+
+    def test_deselected_stream_keeps_its_retry(self):
+        schemas = {k: v for k, v in PR_SCHEMAS.items() if k != "reviews"}
+        for list_prs in (True, False):
+            with self.subTest(list_prs=list_prs):
+                state, _ = sync(
+                    tap_github.get_all_pull_requests,
+                    schemas,
+                    PR_MDATA,
+                    self.pending(),
+                    FakeGithub(list_prs=list_prs),
+                )
+                self.assertEqual(retries(state, self.KEY)["7"]["streams"], {"reviews": 1})
 
 
 class TestPullRequestChildPages(unittest.TestCase):
@@ -178,8 +222,14 @@ class TestWorkflowRunJobRetries(unittest.TestCase):
         state, written = sync_runs({}, FakeGithub(failing=["/runs/9/jobs"]))
 
         self.assertEqual(written, ["workflow_runs", "workflows"])
-        self.assertEqual(retries(state, self.KEY), {"9": 1})
+        self.assertEqual(
+            retries(state, self.KEY), {"9": {"id": 9, "streams": {"workflow_run_jobs": 1}}}
+        )
         self.assertIn("since", state["bookmarks"][REPO]["workflow_runs"])
+
+        state["bookmarks"][REPO]["workflow_runs"] = {"since": START_DATE}
+        state, _ = sync_runs(state, FakeGithub(failing=["/runs/9/jobs"]))
+        self.assertEqual(retries(state, self.KEY)["9"]["streams"], {"workflow_run_jobs": 2})
 
         state, written = sync_runs(state, FakeGithub(list_runs=False))
 

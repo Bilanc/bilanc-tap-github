@@ -711,16 +711,28 @@ def get_child_retries(state, repo_path, key):
     return dict(bookmarks.get_bookmark(state, repo_path, key) or {})
 
 
-def record_child_result(state, repo_path, key, parent_id, complete):
+def record_child_result(
+    state, repo_path, key, parent_key, parent_id, stream_id, complete, already_counted=()
+):
+    parent_key = str(parent_key)
     retries = get_child_retries(state, repo_path, key)
-    failures = retries.pop(str(parent_id), 0)
-    if not complete:
-        if failures >= MAX_CHILD_RETRY_RUNS:
+    streams = dict(retries.pop(parent_key, {}).get("streams", {}))
+    if complete:
+        streams.pop(stream_id, None)
+    elif (parent_key, stream_id) not in already_counted:
+        failures = streams.pop(stream_id, 0) + 1
+        if failures > MAX_CHILD_RETRY_RUNS:
             logger.error(
-                "Giving up on %s %s in %s after %s retries", key, parent_id, repo_path, failures
+                "Giving up on %s for %s in %s after %s retries",
+                stream_id,
+                parent_key,
+                repo_path,
+                MAX_CHILD_RETRY_RUNS,
             )
         else:
-            retries[str(parent_id)] = failures + 1
+            streams[stream_id] = failures
+    if streams:
+        retries[parent_key] = {"id": parent_id, "streams": streams}
     if retries:
         singer.write_bookmark(state, repo_path, key, retries)
     elif bookmarks.get_bookmark(state, repo_path, key) is not None:
@@ -1939,20 +1951,13 @@ def get_all_pull_requests(schemas, repo_path, state, mdata, start_date):
         bookmark_time = 0
     sync_start_time = singer.utils.now()
 
-    for pr_num in get_child_retries(state, repo_path, PULL_REQUESTS_RETRY_KEY):
-        try:
-            response = authed_get(
-                "pull_request_details",
-                api_base_url + "/repos/{}/pulls/{}".format(repo_path, pr_num),
-            )
-        except BadGatewayError:
-            record_child_result(state, repo_path, PULL_REQUESTS_RETRY_KEY, pr_num, False)
-            continue
-        pr = response.json()
-        complete = True
-        if response.status_code == 200 and pr.get("id"):
-            complete = sync_pull_request(pr, schemas, repo_path, state, mdata, singer.utils.now())
-        record_child_result(state, repo_path, PULL_REQUESTS_RETRY_KEY, pr_num, complete)
+    retried = set()
+    for pr_num, retry in get_child_retries(state, repo_path, PULL_REQUESTS_RETRY_KEY).items():
+        stream_ids = [stream_id for stream_id in retry["streams"] if schemas.get(stream_id)]
+        sync_pull_request_children(
+            pr_num, retry["id"], stream_ids, schemas, repo_path, state, mdata, sync_start_time
+        )
+        retried.update((pr_num, stream_id) for stream_id in stream_ids)
 
     with metrics.record_counter("pull_requests") as counter:
         for response in authed_get_all_pages(
@@ -1980,12 +1985,8 @@ def get_all_pull_requests(schemas, repo_path, state, mdata, start_date):
                 ):
                     return state
 
-                pr_num = pr.get("number")
-                complete = sync_pull_request(
-                    pr, schemas, repo_path, state, mdata, extraction_time
-                )
-                record_child_result(
-                    state, repo_path, PULL_REQUESTS_RETRY_KEY, pr_num, complete
+                sync_pull_request(
+                    pr, schemas, repo_path, state, mdata, extraction_time, retried
                 )
                 singer.write_bookmark(
                     state,
@@ -1998,9 +1999,7 @@ def get_all_pull_requests(schemas, repo_path, state, mdata, start_date):
     return state
 
 
-def sync_pull_request(pr, schemas, repo_path, state, mdata, extraction_time):
-    pr_num = pr.get("number")
-    pr_id = pr.get("id")
+def sync_pull_request(pr, schemas, repo_path, state, mdata, extraction_time, retried=()):
     pr["_sdc_repository"] = repo_path
 
     try:
@@ -2017,45 +2016,27 @@ def sync_pull_request(pr, schemas, repo_path, state, mdata, extraction_time):
     add_insert_timestamp(rec)
     write_record("pull_requests", rec, time_extracted=extraction_time)
 
-    def details():
-        detail = get_pull_request_details(
-            pr,
-            schemas["pull_request_details"],
-            repo_path,
-            state,
-            mdata["pull_request_details"],
-        )
-        if detail:
-            yield detail
-        else:
-            logger.warning(
-                f"Pull request details not found or failed to process for record: {pr_id}"
-            )
+    stream_ids = [
+        stream_id
+        for stream_id in SUB_STREAMS["pull_requests"]
+        if schemas.get(stream_id)
+        and (stream_id != "pull_request_files" or pr.get("state") == "closed")
+    ]
+    sync_pull_request_children(
+        pr.get("number"), pr.get("id"), stream_ids, schemas, repo_path, state, mdata, extraction_time, retried
+    )
 
-    children = {
-        "reviews": lambda: get_reviews_for_pr(
-            pr_num, schemas["reviews"], repo_path, state, mdata["reviews"]
-        ),
-        "review_comments": lambda: get_review_comments_for_pr(
-            pr_num, schemas["review_comments"], repo_path, state, mdata["review_comments"]
-        ),
-        "pr_commits": lambda: get_commits_for_pr(
-            pr_num, pr_id, schemas["pr_commits"], repo_path, state, mdata["pr_commits"]
-        ),
-        "pull_request_files": lambda: get_pull_request_files(
-            pr_num, pr_id, schemas["pull_request_files"], repo_path, state, mdata["pull_request_files"]
-        ),
-        "pull_request_details": details,
-    }
-    complete = True
-    for stream_id, get_records in children.items():
-        if not schemas.get(stream_id):
-            continue
-        if stream_id == "pull_request_files" and pr.get("state") != "closed":
-            continue
+
+def sync_pull_request_children(
+    pr_num, pr_id, stream_ids, schemas, repo_path, state, mdata, extraction_time, retried=()
+):
+    for stream_id in stream_ids:
+        complete = True
         try:
             with metrics.record_counter(stream_id) as counter:
-                for child in get_records():
+                for child in get_pull_request_child_records(
+                    stream_id, pr_num, pr_id, schemas[stream_id], repo_path, state, mdata[stream_id]
+                ):
                     write_record(stream_id, child, time_extracted=extraction_time)
                     counter.increment()
         except BadGatewayError as e:
@@ -2067,7 +2048,29 @@ def sync_pull_request(pr, schemas, repo_path, state, mdata, extraction_time):
                 repo_path,
                 e,
             )
-    return complete
+        record_child_result(
+            state, repo_path, PULL_REQUESTS_RETRY_KEY, pr_num, pr_id, stream_id, complete, retried
+        )
+
+
+def get_pull_request_child_records(stream_id, pr_num, pr_id, schema, repo_path, state, mdata):
+    if stream_id == "reviews":
+        return get_reviews_for_pr(pr_num, schema, repo_path, state, mdata)
+    if stream_id == "review_comments":
+        return get_review_comments_for_pr(pr_num, schema, repo_path, state, mdata)
+    if stream_id == "pr_commits":
+        return get_commits_for_pr(pr_num, pr_id, schema, repo_path, state, mdata)
+    if stream_id == "pull_request_files":
+        return get_pull_request_files(pr_num, pr_id, schema, repo_path, state, mdata)
+
+    url = api_base_url + "/repos/{}/pulls/{}".format(repo_path, pr_num)
+    detail = get_pull_request_details({"url": url}, schema, repo_path, state, mdata)
+    if detail:
+        return [detail]
+    logger.warning(
+        "Pull request details not found or failed to process for PR %s in %s", pr_num, repo_path
+    )
+    return []
 
 
 def get_pull_request_details(pull_request, schemas, repo_path, state, mdata):
@@ -2546,9 +2549,12 @@ def get_all_workflows(schemas, repo_path, state, mdata, start_date):
     synced_any_runs = False
     all_runs_synced = True
 
+    retried = set()
+
     if schemas.get("workflow_run_jobs"):
         for run_id in get_child_retries(state, repo_path, WORKFLOW_RUN_JOBS_RETRY_KEY):
             sync_jobs_for_workflow_run(run_id, schemas, repo_path, state, mdata)
+            retried.add((run_id, "workflow_run_jobs"))
 
     with metrics.record_counter("workflows") as counter:
         for response in authed_get_all_pages(
@@ -2576,6 +2582,7 @@ def get_all_workflows(schemas, repo_path, state, mdata, start_date):
                             mdata,
                             start_date,
                             bookmark_time=runs_bookmark_time,
+                            retried=retried,
                         ):
                             write_record(
                                 "workflow_runs",
@@ -2623,7 +2630,7 @@ def get_workflow_runs_bookmark_time(state, repo_path, start_date):
 
 
 def get_workflow_runs_for_workflow(
-    workflow_id, schemas, repo_path, state, mdata, start_date, bookmark_time=None
+    workflow_id, schemas, repo_path, state, mdata, start_date, bookmark_time=None, retried=()
 ):
     # The caller (get_all_workflows) resolves the repo-wide bookmark once and
     # passes it in so every workflow in the repo is cut off at the same instant.
@@ -2652,7 +2659,9 @@ def get_workflow_runs_for_workflow(
                     return state
                 run_id = run["id"]
                 if schemas.get("workflow_run_jobs"):
-                    sync_jobs_for_workflow_run(run_id, schemas, repo_path, state, mdata)
+                    sync_jobs_for_workflow_run(
+                        run_id, schemas, repo_path, state, mdata, retried
+                    )
                 run["_sdc_repository"] = repo_path
                 actor = run.get("actor") or {}
                 run["actor_id"] = actor.get("id")
@@ -2681,7 +2690,7 @@ def get_workflow_runs_for_workflow(
         return state
 
 
-def sync_jobs_for_workflow_run(run_id, schemas, repo_path, state, mdata):
+def sync_jobs_for_workflow_run(run_id, schemas, repo_path, state, mdata, retried=()):
     complete = True
     try:
         for job in get_jobs_for_workflow_run(
@@ -2696,7 +2705,16 @@ def sync_jobs_for_workflow_run(run_id, schemas, repo_path, state, mdata):
             repo_path,
             e,
         )
-    record_child_result(state, repo_path, WORKFLOW_RUN_JOBS_RETRY_KEY, run_id, complete)
+    record_child_result(
+        state,
+        repo_path,
+        WORKFLOW_RUN_JOBS_RETRY_KEY,
+        run_id,
+        run_id,
+        "workflow_run_jobs",
+        complete,
+        retried,
+    )
 
 
 def get_jobs_for_workflow_run(run_id, schema, repo_path, state, mdata):
