@@ -2086,8 +2086,9 @@ def get_pull_request_details(pull_request, schemas, repo_path, state, mdata):
 def get_reviews_for_pr(pr_number, schema, repo_path, state, mdata):
     for response in authed_get_all_pages(
         "reviews",
-        api_base_url + "/repos/{}/pulls/{}/reviews".format(repo_path, pr_number),
+        api_base_url + "/repos/{}/pulls/{}/reviews?per_page=100".format(repo_path, pr_number),
         raise_on_server_error=True,
+        shrink_on_bad_gateway=True,
     ):
         reviews = response.json()
         if not isinstance(reviews, list):
@@ -2102,16 +2103,17 @@ def get_reviews_for_pr(pr_number, schema, repo_path, state, mdata):
                 )
             yield rec
 
-        return state
+    return state
 
 
 def get_review_comments_for_pr(pr_number, schema, repo_path, state, mdata):
     for response in authed_get_all_pages(
         "comments",
-        api_base_url + "/repos/{}/pulls/{}/comments".format(
+        api_base_url + "/repos/{}/pulls/{}/comments?per_page=100".format(
             repo_path, pr_number
         ),
         raise_on_server_error=True,
+        shrink_on_bad_gateway=True,
     ):
         review_comments = response.json()
         if not isinstance(review_comments, list):
@@ -2126,7 +2128,7 @@ def get_review_comments_for_pr(pr_number, schema, repo_path, state, mdata):
                 )
             yield rec
 
-        return state
+    return state
 
 
 def get_commits_for_pr(pr_number, pr_id, schema, repo_path, state, mdata):
@@ -2137,6 +2139,7 @@ def get_commits_for_pr(pr_number, pr_id, schema, repo_path, state, mdata):
             repo_path, pr_number
         ),
         raise_on_server_error=True,
+        shrink_on_bad_gateway=True,
     ):
 
         commit_data = response.json()
@@ -2171,18 +2174,19 @@ def get_commits_for_pr(pr_number, pr_id, schema, repo_path, state, mdata):
                 )
             yield rec
 
-        if bad_gateway:
-            raise bad_gateway
+    if bad_gateway:
+        raise bad_gateway
 
-        return state
+    return state
 
 
 def get_pull_request_files(pr_number, pr_id, schema, repo_path, state, mdata):
     logger.info("Starting to process files for PR %s", pr_number)
     for response in authed_get_all_pages(
         "pull_request_files",
-        api_base_url + "/repos/{}/pulls/{}/files".format(repo_path, pr_number),
+        api_base_url + "/repos/{}/pulls/{}/files?per_page=100".format(repo_path, pr_number),
         raise_on_server_error=True,
+        shrink_on_bad_gateway=True,
     ):
         file_data = response.json()
         if not isinstance(file_data, list):

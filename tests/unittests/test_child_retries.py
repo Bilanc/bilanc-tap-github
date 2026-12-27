@@ -147,6 +147,30 @@ class TestPullRequestRetries(unittest.TestCase):
         self.assertEqual(retries(state, self.KEY), {})
 
 
+class TestPullRequestChildPages(unittest.TestCase):
+    def test_every_page_of_each_child_is_read(self):
+        cases = {
+            "reviews": lambda s: tap_github.get_reviews_for_pr(7, s, REPO, {}, []),
+            "review_comments": lambda s: tap_github.get_review_comments_for_pr(7, s, REPO, {}, []),
+            "pr_commits": lambda s: tap_github.get_commits_for_pr(7, 70, s, REPO, {}, []),
+            "pull_request_files": lambda s: tap_github.get_pull_request_files(7, 70, s, REPO, {}, []),
+        }
+
+        def get(source, url, headers={}, **kwargs):
+            if source == "commit_details":
+                return MockResponse({"files": [], "stats": {}})
+            if "page=2" in url:
+                return MockResponse([{"id": 2, "sha": "b"}])
+            self.assertIn("per_page=100", url)
+            page = MockResponse([{"id": 1, "sha": "a"}])
+            page.links = {"next": {"url": url + "&page=2"}}
+            return page
+
+        for stream, read in cases.items():
+            with self.subTest(stream=stream), mock.patch("tap_github.authed_get", side_effect=get):
+                self.assertEqual(len(list(read({"type": "object"}))), 2)
+
+
 class TestWorkflowRunJobRetries(unittest.TestCase):
     KEY = tap_github.WORKFLOW_RUN_JOBS_RETRY_KEY
 
