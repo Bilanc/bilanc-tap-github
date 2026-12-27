@@ -173,6 +173,10 @@ class RetriableServerError(GithubException):
     pass
 
 
+class SecondaryRateLimitError(RetriableServerError):
+    pass
+
+
 class BadGatewayError(RetriableServerError):
     pass
 
@@ -2337,6 +2341,39 @@ def graphql_url():
     return api_base_url + "/graphql"
 
 
+def is_secondary_rate_limit(response):
+    if "secondary rate limit" in response.text.lower():
+        return True
+    if response.headers.get("X-RateLimit-Remaining") == "0":
+        return False
+    return response.status_code == 429 or (
+        response.status_code == 403 and "Retry-After" in response.headers
+    )
+
+
+def post_graphql(source, payload):
+    for attempt in range(MAX_THROTTLE_ATTEMPTS):
+        refresh_token_if_expired()
+        with metrics.http_request_timer(source) as timer:
+            resp = session.request(
+                method="post", url=graphql_url(), json=payload, timeout=get_request_timeout()
+            )
+            timer.tags[metrics.Tag.http_status_code] = resp.status_code
+        if not is_secondary_rate_limit(resp):
+            return resp
+        if attempt < MAX_THROTTLE_ATTEMPTS - 1:
+            delay = get_throttle_delay(resp, attempt)
+            logger.warning(
+                "Secondary rate limit on %s; retry %s/%s in %s seconds",
+                source,
+                attempt + 1,
+                MAX_THROTTLE_ATTEMPTS - 1,
+                delay,
+            )
+            time.sleep(delay)
+    raise SecondaryRateLimitError("Secondary rate limit persisted on {}".format(source))
+
+
 def query_commit_lookups(repo_path, shas):
     owner, name = repo_path.split("/", 1)
     commits = " ".join(
@@ -2353,15 +2390,9 @@ def query_commit_lookups(repo_path, shas):
           associatedPullRequests(first: 100) { nodes { fullDatabaseId } }
         }
     """ % commits
-    refresh_token_if_expired()
-    with metrics.http_request_timer("commit_lookups") as timer:
-        resp = session.request(
-            method="post",
-            url=graphql_url(),
-            json={"query": query, "variables": {"owner": owner, "name": name}},
-            timeout=get_request_timeout(),
-        )
-        timer.tags[metrics.Tag.http_status_code] = resp.status_code
+    resp = post_graphql(
+        "commit_lookups", {"query": query, "variables": {"owner": owner, "name": name}}
+    )
     if resp.status_code >= 500:
         raise RetriableServerError("HTTP {} from GraphQL".format(resp.status_code))
     if resp.status_code != 200:
@@ -2384,7 +2415,10 @@ def query_commit_lookups(repo_path, shas):
         commit = repository.get("c{}".format(index)) or {}
         pull_requests = (commit.get("associatedPullRequests") or {}).get("nodes")
         additions, deletions = commit.get("additions"), commit.get("deletions")
-        if pull_requests is None or None in pull_requests or None in (additions, deletions):
+        if pull_requests is None or None in (additions, deletions):
+            continue
+        pull_request_ids = [(pr or {}).get("fullDatabaseId") for pr in pull_requests]
+        if None in pull_request_ids:
             continue
         lookups[sha] = {
             "stats": {
@@ -2392,7 +2426,7 @@ def query_commit_lookups(repo_path, shas):
                 "deletions": deletions,
                 "total": additions + deletions,
             },
-            "pull_request_ids": [int(pr["fullDatabaseId"]) for pr in pull_requests],
+            "pull_request_ids": [int(pr_id) for pr_id in pull_request_ids],
         }
     return lookups
 
@@ -2404,6 +2438,8 @@ def get_commit_lookups(repo_path, shas, batch_size):
         batch = shas[index : index + batch_size]
         try:
             lookups.update(query_commit_lookups(repo_path, batch))
+        except SecondaryRateLimitError:
+            raise
         except (RetriableServerError, requests.RequestException) as e:
             logger.warning(
                 "GraphQL lookup of %s commits failed for %s: %s", len(batch), repo_path, e
