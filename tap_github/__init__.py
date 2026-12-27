@@ -1904,24 +1904,40 @@ def get_all_project_columns(project_id, schemas, repo_path, state, mdata, start_
     return state
 
 
+RELEASES_OVERLAP = timedelta(days=1)
+RELEASES_EDIT_WINDOW = timedelta(days=180)
+
+
+def release_changed_at(release):
+    return max(
+        singer.utils.strptime_to_utc(release[field])
+        for field in ("created_at", "published_at", "updated_at")
+        if release.get(field)
+    )
+
+
+@keep_bookmarks_on_bad_gateway("releases")
 def get_all_releases(schemas, repo_path, state, mdata, _start_date):
-    # Releases doesn't seem to have an `updated_at` property, yet can be edited.
-    # For this reason and since the volume of release can safely be considered low,
-    #    bookmarks were ignored for releases.
+    bookmark = get_bookmark(state, repo_path, "releases", "since", None)
+    changed_since = (
+        singer.utils.strptime_to_utc(bookmark) - RELEASES_OVERLAP if bookmark else None
+    )
+    sync_start_time = singer.utils.now()
 
     with metrics.record_counter("releases") as counter:
         for response in authed_get_all_pages(
             "releases",
-            api_base_url + "/repos/{}/releases?sort=created_at&direction=desc".format(
-                repo_path
-            ),
+            api_base_url + "/repos/{}/releases?per_page=100".format(repo_path),
+            raise_on_server_error=True,
         ):
             releases = response.json()
             if not isinstance(releases, list):
                 logger.warning("Expected list of releases but got %s, skipping", type(releases).__name__)
-                continue
+                return state
             extraction_time = singer.utils.now()
             for r in releases:
+                if changed_since and r.get("updated_at") and release_changed_at(r) < changed_since:
+                    continue
                 r["_sdc_repository"] = repo_path
 
                 # transform and write release record
@@ -1933,6 +1949,16 @@ def get_all_releases(schemas, repo_path, state, mdata, _start_date):
                 write_record("releases", rec, time_extracted=extraction_time)
                 counter.increment()
 
+            if changed_since and releases and all(
+                r.get("updated_at")
+                and release_changed_at(r) < changed_since - RELEASES_EDIT_WINDOW
+                for r in releases
+            ):
+                break
+
+    singer.write_bookmark(
+        state, repo_path, "releases", {"since": singer.utils.strftime(sync_start_time)}
+    )
     return state
 
 
