@@ -62,6 +62,12 @@ _commit_stats_cache: Dict[Tuple[str, str], Optional[dict]] = {}
 # set default timeout of 300 seconds
 REQUEST_TIMEOUT = 300
 MAX_THROTTLE_ATTEMPTS = 5
+LARGE_PAGE_SIZE = 100
+SMALL_PAGE_SIZE = 25
+LARGE_PAGE_BAD_GATEWAY_TRIES = 3
+MAX_CHILD_RETRY_RUNS = 10
+PULL_REQUESTS_RETRY_KEY = "pull_requests_retry"
+WORKFLOW_RUN_JOBS_RETRY_KEY = "workflow_run_jobs_retry"
 
 REQUIRED_CONFIG_KEYS = ["start_date"]
 
@@ -526,22 +532,37 @@ def has_json_body(resp):
 # pylint: disable=dangerous-default-value
 # during 'Timeout' error there is also possibility of 'ConnectionError',
 # hence added backoff for 'ConnectionError' too.
-@backoff.on_exception(
-    backoff.expo,
-    (
-        requests.Timeout,
-        requests.ConnectionError,
-        requests.exceptions.ChunkedEncodingError,
-        ConnectionRefusedError,
-        ConnectionResetError,
-        APIRateLimitExceededError,
-        RetriableServerError,
-        InternalServerError,
-    ),
-    max_tries=10,
-    factor=2,
-)
-def authed_get(source, url, headers={}):
+def authed_get(source, url, headers={}, max_bad_gateways=10):
+    return backoff.on_exception(
+        backoff.expo,
+        (
+            requests.Timeout,
+            requests.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+            ConnectionRefusedError,
+            ConnectionResetError,
+            APIRateLimitExceededError,
+            RetriableServerError,
+            InternalServerError,
+        ),
+        max_tries=10,
+        factor=2,
+        giveup=GiveUpOnBadGateway(max_bad_gateways),
+    )(authed_get_once)(source, url, headers)
+
+
+class GiveUpOnBadGateway:
+    def __init__(self, max_tries):
+        self.max_tries = max_tries
+        self.failures = 0
+
+    def __call__(self, error):
+        if isinstance(error, BadGatewayError):
+            self.failures += 1
+        return self.failures >= self.max_tries
+
+
+def authed_get_once(source, url, headers):
     with metrics.http_request_timer(source) as timer:
         for attempt in range(MAX_THROTTLE_ATTEMPTS):
             refresh_token_if_expired()
@@ -599,11 +620,38 @@ def authed_get(source, url, headers={}):
         return resp
 
 
-def authed_get_all_pages(source, url, headers={}, raise_on_server_error=False):
+def smaller_page_url(url):
+    parts = urllib.parse.urlsplit(url)
+    query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+    if query.get("per_page") != str(LARGE_PAGE_SIZE):
+        return None
+    query["per_page"] = str(SMALL_PAGE_SIZE)
+    if "page" in query and "after" not in query:
+        query["page"] = str((int(query["page"]) - 1) * (LARGE_PAGE_SIZE // SMALL_PAGE_SIZE) + 1)
+    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
+
+
+def authed_get_all_pages(
+    source, url, headers={}, raise_on_server_error=False, shrink_on_bad_gateway=False
+):
     while True:
+        smaller_url = smaller_page_url(url) if shrink_on_bad_gateway else None
         try:
-            r = authed_get(source, url, headers)
+            if smaller_url:
+                r = authed_get(
+                    source, url, headers, max_bad_gateways=LARGE_PAGE_BAD_GATEWAY_TRIES
+                )
+            else:
+                r = authed_get(source, url, headers)
         except BadGatewayError as e:
+            if smaller_url:
+                logger.warning(
+                    "Retrying %s with %s records per page after repeated 502s",
+                    source,
+                    SMALL_PAGE_SIZE,
+                )
+                url = smaller_url
+                continue
             if raise_on_server_error:
                 # Let the caller decide (e.g. skip the repo without bookmarking)
                 # instead of silently treating a truncated page set as complete.
@@ -657,6 +705,38 @@ def keep_bookmarks_on_bad_gateway(*stream_ids):
         return wrapper
 
     return decorator
+
+
+def get_child_retries(state, repo_path, key):
+    return dict(bookmarks.get_bookmark(state, repo_path, key) or {})
+
+
+def record_child_result(
+    state, repo_path, key, parent_key, parent_id, stream_id, complete, already_counted=()
+):
+    parent_key = str(parent_key)
+    retries = get_child_retries(state, repo_path, key)
+    streams = dict(retries.pop(parent_key, {}).get("streams", {}))
+    if complete:
+        streams.pop(stream_id, None)
+    elif (parent_key, stream_id) not in already_counted:
+        failures = streams.pop(stream_id, 0) + 1
+        if failures > MAX_CHILD_RETRY_RUNS:
+            logger.error(
+                "Giving up on %s for %s in %s after %s retries",
+                stream_id,
+                parent_key,
+                repo_path,
+                MAX_CHILD_RETRY_RUNS,
+            )
+        else:
+            streams[stream_id] = failures
+    if streams:
+        retries[parent_key] = {"id": parent_id, "streams": streams}
+    if retries:
+        singer.write_bookmark(state, repo_path, key, retries)
+    elif bookmarks.get_bookmark(state, repo_path, key) is not None:
+        bookmarks.clear_bookmark(state, repo_path, key)
 
 
 def get_abs_path(path):
@@ -1856,14 +1936,7 @@ def get_all_releases(schemas, repo_path, state, mdata, _start_date):
     return state
 
 
-@keep_bookmarks_on_bad_gateway(
-    "pull_requests",
-    "reviews",
-    "review_comments",
-    "pr_commits",
-    "pull_request_details",
-    "pull_request_files",
-)
+@keep_bookmarks_on_bad_gateway("pull_requests")
 def get_all_pull_requests(schemas, repo_path, state, mdata, start_date):
     """
     https://developer.github.com/v3/pulls/#list-pull-requests
@@ -1876,174 +1949,131 @@ def get_all_pull_requests(schemas, repo_path, state, mdata, start_date):
         bookmark_time = singer.utils.strptime_to_utc(bookmark_value)
     else:
         bookmark_time = 0
+    sync_start_time = singer.utils.now()
 
-    with metrics.record_counter("pull_requests") as counter, metrics.record_counter(
-        "pull_request_details"
-    ) as details_counter:
-        with metrics.record_counter("reviews") as reviews_counter:
-            for response in authed_get_all_pages(
-                "pull_requests",
-                api_base_url + "/repos/{}/pulls?state=all&sort=updated&direction=desc&per_page=100".format(
-                    repo_path
-                ),
-                raise_on_server_error=True,
-            ):
-                pull_requests = response.json()
-                if not isinstance(pull_requests, list):
-                    logger.warning("Expected list of pull_requests but got %s, skipping", type(pull_requests).__name__)
-                    continue
-                extraction_time = singer.utils.now()
-                for pr in pull_requests:
+    already_counted = set()
+    for pr_num, retry in get_child_retries(state, repo_path, PULL_REQUESTS_RETRY_KEY).items():
+        stream_ids = [stream_id for stream_id in retry["streams"] if schemas.get(stream_id)]
+        failed = sync_pull_request_children(
+            pr_num, retry["id"], stream_ids, schemas, repo_path, state, mdata, sync_start_time
+        )
+        already_counted.update((pr_num, stream_id) for stream_id in failed)
 
-                    # skip records that haven't been updated since the last run
-                    # the GitHub API doesn't currently allow a ?since param for pulls
-                    # once we find the first piece of old data we can return, thanks to
-                    # the sorting
-                    if (
-                        bookmark_time
-                        and singer.utils.strptime_to_utc(pr.get("updated_at"))
-                        < bookmark_time
-                    ):
-                        return state
+    with metrics.record_counter("pull_requests") as counter:
+        for response in authed_get_all_pages(
+            "pull_requests",
+            api_base_url + "/repos/{}/pulls?state=all&sort=updated&direction=desc&per_page=100".format(
+                repo_path
+            ),
+            raise_on_server_error=True,
+        ):
+            pull_requests = response.json()
+            if not isinstance(pull_requests, list):
+                logger.warning("Expected list of pull_requests but got %s, skipping", type(pull_requests).__name__)
+                continue
+            extraction_time = singer.utils.now()
+            for pr in pull_requests:
 
-                    pr_num = pr.get("number")
-                    pr_id = pr.get("id")
-                    pr["_sdc_repository"] = repo_path
-                    pr_state = pr.get("state")
+                # skip records that haven't been updated since the last run
+                # the GitHub API doesn't currently allow a ?since param for pulls
+                # once we find the first piece of old data we can return, thanks to
+                # the sorting
+                if (
+                    bookmark_time
+                    and singer.utils.strptime_to_utc(pr.get("updated_at"))
+                    < bookmark_time
+                ):
+                    return state
 
-                    # transform and write pull_request record
-                    try:
-                        with singer.Transformer() as transformer:
-                            rec = transformer.transform(
-                                pr,
-                                schemas["pull_requests"],
-                                metadata=metadata.to_map(mdata["pull_requests"]),
-                            )
-                    except:
-                        logger.exception(f"Failed to transform record [{pr}]")
-                        raise
-
-                    add_insert_timestamp(rec)
-                    write_record(
-                        "pull_requests", rec, time_extracted=extraction_time
-                    )
-                    singer.write_bookmark(
-                        state,
-                        repo_path,
-                        "pull_requests",
-                        {"since": singer.utils.strftime(extraction_time)},
-                    )
-                    counter.increment()
-
-                    # sync reviews if that schema is present (only there if selected)
-                    if schemas.get("reviews"):
-                        for review_rec in get_reviews_for_pr(
-                            pr_num,
-                            schemas["reviews"],
-                            repo_path,
-                            state,
-                            mdata["reviews"],
-                        ):
-                            write_record(
-                                "reviews", review_rec, time_extracted=extraction_time
-                            )
-                            singer.write_bookmark(
-                                state,
-                                repo_path,
-                                "reviews",
-                                {"since": singer.utils.strftime(extraction_time)},
-                            )
-
-                            reviews_counter.increment()
-
-                    # sync review comments if that schema is present (only there if selected)
-                    if schemas.get("review_comments"):
-                        for review_comment_rec in get_review_comments_for_pr(
-                            pr_num,
-                            schemas["review_comments"],
-                            repo_path,
-                            state,
-                            mdata["review_comments"],
-                        ):
-                            write_record(
-                                "review_comments",
-                                review_comment_rec,
-                                time_extracted=extraction_time,
-                            )
-                            singer.write_bookmark(
-                                state,
-                                repo_path,
-                                "review_comments",
-                                {"since": singer.utils.strftime(extraction_time)},
-                            )
-
-                    if schemas.get("pr_commits"):
-                        for pr_commit in get_commits_for_pr(
-                            pr_num,
-                            pr_id,
-                            schemas["pr_commits"],
-                            repo_path,
-                            state,
-                            mdata["pr_commits"],
-                        ):
-                            write_record(
-                                "pr_commits", pr_commit, time_extracted=extraction_time
-                            )
-                            singer.write_bookmark(
-                                state,
-                                repo_path,
-                                "pr_commits",
-                                {"since": singer.utils.strftime(extraction_time)},
-                            )
-
-                    if schemas.get("pull_request_files") and pr_state == "closed":
-                        for pr_file in get_pull_request_files(
-                            pr_num,
-                            pr_id,
-                            schemas["pull_request_files"],
-                            repo_path,
-                            state,
-                            mdata["pull_request_files"],
-                        ):
-                            write_record(
-                                "pull_request_files",
-                                pr_file,
-                                time_extracted=extraction_time,
-                            )
-                            singer.write_bookmark(
-                                state,
-                                repo_path,
-                                "pull_request_files",
-                                {"since": singer.utils.strftime(extraction_time)},
-                            )
-
-                    if schemas.get("pull_request_details"):
-                        pull_request_detail = get_pull_request_details(
-                            rec,
-                            schemas["pull_request_details"],
-                            repo_path,
-                            state,
-                            mdata["pull_request_details"],
-                        )
-                        if pull_request_detail:
-                            write_record(
-                                "pull_request_details",
-                                pull_request_detail,
-                                time_extracted=extraction_time,
-                            )
-                            singer.write_bookmark(
-                                state,
-                                repo_path,
-                                "pull_request_details",
-                                {"since": singer.utils.strftime(extraction_time)},
-                            )
-                            details_counter.increment()
-                        else:
-                            logger.warning(
-                                f"Pull request details not found or failed to process for record: {rec['id']}"
-                            )
+                sync_pull_request(
+                    pr, schemas, repo_path, state, mdata, extraction_time, already_counted
+                )
+                singer.write_bookmark(
+                    state,
+                    repo_path,
+                    "pull_requests",
+                    {"since": singer.utils.strftime(sync_start_time)},
+                )
+                counter.increment()
 
     return state
+
+
+def sync_pull_request(pr, schemas, repo_path, state, mdata, extraction_time, already_counted=()):
+    pr["_sdc_repository"] = repo_path
+
+    try:
+        with singer.Transformer() as transformer:
+            rec = transformer.transform(
+                pr,
+                schemas["pull_requests"],
+                metadata=metadata.to_map(mdata["pull_requests"]),
+            )
+    except:
+        logger.exception(f"Failed to transform record [{pr}]")
+        raise
+
+    add_insert_timestamp(rec)
+    write_record("pull_requests", rec, time_extracted=extraction_time)
+
+    stream_ids = [
+        stream_id
+        for stream_id in SUB_STREAMS["pull_requests"]
+        if schemas.get(stream_id)
+        and (stream_id != "pull_request_files" or pr.get("state") == "closed")
+    ]
+    sync_pull_request_children(
+        pr.get("number"), pr.get("id"), stream_ids, schemas, repo_path, state, mdata, extraction_time, already_counted
+    )
+
+
+def sync_pull_request_children(
+    pr_num, pr_id, stream_ids, schemas, repo_path, state, mdata, extraction_time, already_counted=()
+):
+    failed = []
+    for stream_id in stream_ids:
+        complete = True
+        try:
+            with metrics.record_counter(stream_id) as counter:
+                for child in get_pull_request_child_records(
+                    stream_id, pr_num, pr_id, schemas[stream_id], repo_path, state, mdata[stream_id]
+                ):
+                    write_record(stream_id, child, time_extracted=extraction_time)
+                    counter.increment()
+        except BadGatewayError as e:
+            complete = False
+            failed.append(stream_id)
+            logger.warning(
+                "Will retry %s for PR %s in %s on the next run after repeated 502s: %s",
+                stream_id,
+                pr_num,
+                repo_path,
+                e,
+            )
+        record_child_result(
+            state, repo_path, PULL_REQUESTS_RETRY_KEY, pr_num, pr_id, stream_id, complete, already_counted
+        )
+    return failed
+
+
+def get_pull_request_child_records(stream_id, pr_num, pr_id, schema, repo_path, state, mdata):
+    if stream_id == "reviews":
+        return get_reviews_for_pr(pr_num, schema, repo_path, state, mdata)
+    if stream_id == "review_comments":
+        return get_review_comments_for_pr(pr_num, schema, repo_path, state, mdata)
+    if stream_id == "pr_commits":
+        return get_commits_for_pr(pr_num, pr_id, schema, repo_path, state, mdata)
+    if stream_id == "pull_request_files":
+        return get_pull_request_files(pr_num, pr_id, schema, repo_path, state, mdata)
+
+    url = api_base_url + "/repos/{}/pulls/{}".format(repo_path, pr_num)
+    detail = get_pull_request_details({"url": url}, schema, repo_path, state, mdata)
+    if detail:
+        return [detail]
+    logger.warning(
+        "Pull request details not found or failed to process for PR %s in %s", pr_num, repo_path
+    )
+    return []
 
 
 def get_pull_request_details(pull_request, schemas, repo_path, state, mdata):
@@ -2062,7 +2092,9 @@ def get_pull_request_details(pull_request, schemas, repo_path, state, mdata):
 def get_reviews_for_pr(pr_number, schema, repo_path, state, mdata):
     for response in authed_get_all_pages(
         "reviews",
-        api_base_url + "/repos/{}/pulls/{}/reviews".format(repo_path, pr_number),
+        api_base_url + "/repos/{}/pulls/{}/reviews?per_page=100".format(repo_path, pr_number),
+        raise_on_server_error=True,
+        shrink_on_bad_gateway=True,
     ):
         reviews = response.json()
         if not isinstance(reviews, list):
@@ -2077,15 +2109,17 @@ def get_reviews_for_pr(pr_number, schema, repo_path, state, mdata):
                 )
             yield rec
 
-        return state
+    return state
 
 
 def get_review_comments_for_pr(pr_number, schema, repo_path, state, mdata):
     for response in authed_get_all_pages(
         "comments",
-        api_base_url + "/repos/{}/pulls/{}/comments".format(
+        api_base_url + "/repos/{}/pulls/{}/comments?per_page=100".format(
             repo_path, pr_number
         ),
+        raise_on_server_error=True,
+        shrink_on_bad_gateway=True,
     ):
         review_comments = response.json()
         if not isinstance(review_comments, list):
@@ -2100,15 +2134,18 @@ def get_review_comments_for_pr(pr_number, schema, repo_path, state, mdata):
                 )
             yield rec
 
-        return state
+    return state
 
 
 def get_commits_for_pr(pr_number, pr_id, schema, repo_path, state, mdata):
+    bad_gateway = None
     for response in authed_get_all_pages(
         "pr_commits",
         api_base_url + "/repos/{}/pulls/{}/commits?per_page=100".format(
             repo_path, pr_number
         ),
+        raise_on_server_error=True,
+        shrink_on_bad_gateway=True,
     ):
 
         commit_data = response.json()
@@ -2122,32 +2159,40 @@ def get_commits_for_pr(pr_number, pr_id, schema, repo_path, state, mdata):
             sha: str = commit["sha"]
             commit["id"] = "{}-{}".format(pr_id, sha)
             add_insert_timestamp(commit)
-            for response in authed_get_all_pages(
-                "commit_details",
-                api_base_url + "/repos/{}/commits/{}".format(repo_path, sha),
-            ):
-                commit_details = response.json()
-                commit["files"] = commit_details.get("files")
-                commit["stats"] = commit_details.get("stats")
-                _commit_stats_cache[(repo_path, sha)] = commit["stats"]
-                with singer.Transformer() as transformer:
-                    rec = transformer.transform(
-                        commit, schema, metadata=metadata.to_map(mdata)
-                    )
-                yield rec
-                # Only the first page is needed (files + stats). Following the
-                # `next` link paginates a large commit's files array, which
-                # GitHub Enterprise rejects with 422 on deep pages.
-                break
+            # Only the first page is needed (files + stats). Following the
+            # `next` link paginates a large commit's files array, which
+            # GitHub Enterprise rejects with 422 on deep pages.
+            try:
+                response = authed_get(
+                    "commit_details",
+                    api_base_url + "/repos/{}/commits/{}".format(repo_path, sha),
+                )
+            except BadGatewayError as e:
+                bad_gateway = e
+                continue
+            commit_details = response.json()
+            commit["files"] = commit_details.get("files")
+            commit["stats"] = commit_details.get("stats")
+            _commit_stats_cache[(repo_path, sha)] = commit["stats"]
+            with singer.Transformer() as transformer:
+                rec = transformer.transform(
+                    commit, schema, metadata=metadata.to_map(mdata)
+                )
+            yield rec
 
-        return state
+    if bad_gateway:
+        raise bad_gateway
+
+    return state
 
 
 def get_pull_request_files(pr_number, pr_id, schema, repo_path, state, mdata):
     logger.info("Starting to process files for PR %s", pr_number)
     for response in authed_get_all_pages(
         "pull_request_files",
-        api_base_url + "/repos/{}/pulls/{}/files".format(repo_path, pr_number),
+        api_base_url + "/repos/{}/pulls/{}/files?per_page=100".format(repo_path, pr_number),
+        raise_on_server_error=True,
+        shrink_on_bad_gateway=True,
     ):
         file_data = response.json()
         if not isinstance(file_data, list):
@@ -2263,6 +2308,7 @@ def get_all_commits(schema, repo_path, state, mdata, start_date):
     https://developer.github.com/v3/repos/commits/#list-commits-on-a-repository
     """
     bookmark = get_bookmark(state, repo_path, "commits", "since", start_date)
+    sync_start_time = singer.utils.now()
     if bookmark:
         query_string = "&since={}".format(bookmark)
     else:
@@ -2312,14 +2358,14 @@ def get_all_commits(schema, repo_path, state, mdata, start_date):
                         state,
                         repo_path,
                         "commits",
-                        {"since": singer.utils.strftime(extraction_time)},
+                        {"since": singer.utils.strftime(sync_start_time)},
                     )
                     counter.increment()
     except RetriableServerError as e:
         # One repo's commits endpoint timing out / 5xx-ing for the whole retry
         # window should not throw away a multi-hour sync of every other stream.
         # Skip the repo and put its bookmark back where this run found it: the
-        # per-record bookmark above is the extraction time, so keeping it after
+        # per-record bookmark above is the sync's start time, so keeping it after
         # a mid-pagination failure would hide the pages we never fetched.
         logger.warning(
             "Skipping commits for %s after exhausting retries on GitHub server error: %s",
@@ -2341,6 +2387,7 @@ def get_all_issues(schema, repo_path, state, mdata, start_date):
     """
 
     bookmark = get_bookmark(state, repo_path, "issues", "since", start_date)
+    sync_start_time = singer.utils.now()
     if bookmark:
         query_string = "&since={}".format(bookmark)
     else:
@@ -2349,7 +2396,7 @@ def get_all_issues(schema, repo_path, state, mdata, start_date):
     with metrics.record_counter("issues") as counter:
         for response in authed_get_all_pages(
             "issues",
-            api_base_url + "/repos/{}/issues?state=all&sort=updated&direction=asc{}&per_page=100".format(
+            api_base_url + "/repos/{}/issues?state=all&sort=updated&direction=desc{}&per_page=100".format(
                 repo_path, query_string
             ),
             raise_on_server_error=True,
@@ -2371,7 +2418,7 @@ def get_all_issues(schema, repo_path, state, mdata, start_date):
                     state,
                     repo_path,
                     "issues",
-                    {"since": singer.utils.strftime(extraction_time)},
+                    {"since": singer.utils.strftime(sync_start_time)},
                 )
                 counter.increment()
     return state
@@ -2384,6 +2431,7 @@ def get_all_comments(schema, repo_path, state, mdata, start_date):
     """
 
     bookmark = get_bookmark(state, repo_path, "comments", "since", start_date)
+    sync_start_time = singer.utils.now()
     if bookmark:
         query_string = "&since={}".format(bookmark)
     else:
@@ -2392,7 +2440,7 @@ def get_all_comments(schema, repo_path, state, mdata, start_date):
     with metrics.record_counter("comments") as counter:
         for response in authed_get_all_pages(
             "comments",
-            api_base_url + "/repos/{}/issues/comments?sort=updated&direction=asc{}".format(
+            api_base_url + "/repos/{}/issues/comments?sort=updated&direction=desc{}".format(
                 repo_path, query_string
             ),
             raise_on_server_error=True,
@@ -2414,7 +2462,7 @@ def get_all_comments(schema, repo_path, state, mdata, start_date):
                     state,
                     repo_path,
                     "comments",
-                    {"since": singer.utils.strftime(extraction_time)},
+                    {"since": singer.utils.strftime(sync_start_time)},
                 )
                 counter.increment()
     return state
@@ -2484,7 +2532,7 @@ def get_all_deployments(schema, repo_path, state, mdata, _start_date):
     return state
 
 
-@keep_bookmarks_on_bad_gateway("workflow_runs", "workflow_run_jobs")
+@keep_bookmarks_on_bad_gateway("workflow_runs")
 def get_all_workflows(schemas, repo_path, state, mdata, start_date):
     """
     https://developer.github.com/v3/actions/workflows/#list-workflows
@@ -2503,6 +2551,13 @@ def get_all_workflows(schemas, repo_path, state, mdata, start_date):
     runs_sync_started = singer.utils.now()
     synced_any_runs = False
     all_runs_synced = True
+
+    already_counted = set()
+
+    if schemas.get("workflow_run_jobs"):
+        for run_id in get_child_retries(state, repo_path, WORKFLOW_RUN_JOBS_RETRY_KEY):
+            if not sync_jobs_for_workflow_run(run_id, schemas, repo_path, state, mdata):
+                already_counted.add((run_id, "workflow_run_jobs"))
 
     with metrics.record_counter("workflows") as counter:
         for response in authed_get_all_pages(
@@ -2530,6 +2585,7 @@ def get_all_workflows(schemas, repo_path, state, mdata, start_date):
                             mdata,
                             start_date,
                             bookmark_time=runs_bookmark_time,
+                            already_counted=already_counted,
                         ):
                             write_record(
                                 "workflow_runs",
@@ -2577,7 +2633,7 @@ def get_workflow_runs_bookmark_time(state, repo_path, start_date):
 
 
 def get_workflow_runs_for_workflow(
-    workflow_id, schemas, repo_path, state, mdata, start_date, bookmark_time=None
+    workflow_id, schemas, repo_path, state, mdata, start_date, bookmark_time=None, already_counted=()
 ):
     # The caller (get_all_workflows) resolves the repo-wide bookmark once and
     # passes it in so every workflow in the repo is cut off at the same instant.
@@ -2594,6 +2650,7 @@ def get_workflow_runs_for_workflow(
             ),
             workflow_runs_headers,
             raise_on_server_error=True,
+            shrink_on_bad_gateway=True,
         ):
             workflow_runs = response.json()
             for run in workflow_runs.get("workflow_runs", []):
@@ -2605,22 +2662,9 @@ def get_workflow_runs_for_workflow(
                     return state
                 run_id = run["id"]
                 if schemas.get("workflow_run_jobs"):
-                    for job in get_jobs_for_workflow_run(
-                        run_id,
-                        schemas["workflow_run_jobs"],
-                        repo_path,
-                        state,
-                        mdata["workflow_run_jobs"],
-                    ):
-                        write_record(
-                            "workflow_run_jobs", job, time_extracted=singer.utils.now()
-                        )
-                        singer.write_bookmark(
-                            state,
-                            repo_path,
-                            "workflow_run_jobs",
-                            {"since": singer.utils.strftime(singer.utils.now())},
-                        )
+                    sync_jobs_for_workflow_run(
+                        run_id, schemas, repo_path, state, mdata, already_counted
+                    )
                 run["_sdc_repository"] = repo_path
                 actor = run.get("actor") or {}
                 run["actor_id"] = actor.get("id")
@@ -2648,6 +2692,35 @@ def get_workflow_runs_for_workflow(
 
         return state
 
+
+def sync_jobs_for_workflow_run(run_id, schemas, repo_path, state, mdata, already_counted=()):
+    complete = True
+    try:
+        for job in get_jobs_for_workflow_run(
+            run_id, schemas["workflow_run_jobs"], repo_path, state, mdata["workflow_run_jobs"]
+        ):
+            write_record("workflow_run_jobs", job, time_extracted=singer.utils.now())
+    except BadGatewayError as e:
+        complete = False
+        logger.warning(
+            "Will retry workflow_run_jobs for run %s in %s on the next run after repeated 502s: %s",
+            run_id,
+            repo_path,
+            e,
+        )
+    record_child_result(
+        state,
+        repo_path,
+        WORKFLOW_RUN_JOBS_RETRY_KEY,
+        run_id,
+        run_id,
+        "workflow_run_jobs",
+        complete,
+        already_counted,
+    )
+    return complete
+
+
 def get_jobs_for_workflow_run(run_id, schema, repo_path, state, mdata):
     with metrics.record_counter("workflow_run_jobs") as counter:
         for response in authed_get_all_pages(
@@ -2655,6 +2728,8 @@ def get_jobs_for_workflow_run(run_id, schema, repo_path, state, mdata):
             api_base_url + "/repos/{}/actions/runs/{}/jobs?sort=updated&direction=desc&per_page=100".format(
                 repo_path, run_id
             ),
+            raise_on_server_error=True,
+            shrink_on_bad_gateway=True,
         ):
             jobs = response.json()
             for job in jobs.get("jobs", []):
