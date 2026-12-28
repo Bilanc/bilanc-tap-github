@@ -5,6 +5,7 @@ import urllib.parse
 import json
 import collections
 import functools
+import itertools
 import time
 import requests
 import backoff
@@ -70,9 +71,11 @@ COMMIT_LOOKUP_BATCH_SIZE = 25
 MIN_COMMIT_LOOKUP_BATCH_SIZE = 5
 MAX_LISTED_WORKFLOW_RUNS = 40000
 WORKFLOW_RUNS_LOOKBACK = timedelta(days=3)
+MAX_WORKFLOW_RUN_AGE = timedelta(days=35)
 WORKFLOW_RUNS_HEADERS = {"Accept": "application/vnd.github.v3.json"}
 PULL_REQUESTS_RETRY_KEY = "pull_requests_retry"
 WORKFLOW_RUN_JOBS_RETRY_KEY = "workflow_run_jobs_retry"
+UNFINISHED_WORKFLOW_RUNS_KEY = "workflow_runs_unfinished"
 
 REQUIRED_CONFIG_KEYS = ["start_date"]
 
@@ -2739,10 +2742,19 @@ def get_all_workflows(schemas, repo_path, state, mdata, start_date):
                 counter.increment()
 
     if workflow_ids and schemas.get("workflow_runs"):
+        unfinished = get_unfinished_run_ids(state, repo_path)
         for workflow_run in get_workflow_runs(
-            workflow_ids, schemas, repo_path, state, mdata, runs_bookmark_time, already_counted
+            workflow_ids,
+            schemas,
+            repo_path,
+            state,
+            mdata,
+            runs_bookmark_time,
+            already_counted,
+            unfinished,
         ):
             write_record("workflow_runs", workflow_run, time_extracted=singer.utils.now())
+        write_unfinished_run_ids(state, repo_path, unfinished)
         # Bookmark the moment this repo's sync STARTED, not finished: a run that
         # completed while we were paging is re-fetched next time (dedup'd on id)
         # rather than lost in the gap.
@@ -2767,18 +2779,69 @@ def get_workflow_runs_bookmark_time(state, repo_path, start_date):
 
 
 def get_workflow_runs(
-    workflow_ids, schemas, repo_path, state, mdata, bookmark_time, already_counted
+    workflow_ids, schemas, repo_path, state, mdata, bookmark_time, already_counted, unfinished
 ):
     seen_run_ids = set()
     with metrics.record_counter("workflow_runs") as counter:
-        for run in list_workflow_runs(workflow_ids, repo_path, bookmark_time):
+        for run in itertools.chain(
+            list_workflow_runs(workflow_ids, repo_path, bookmark_time),
+            load_unfinished_runs(repo_path, unfinished, seen_run_ids),
+        ):
             if run["id"] in seen_run_ids:
                 continue
             seen_run_ids.add(run["id"])
+            if is_unfinished(run):
+                unfinished.add(run["id"])
+            else:
+                unfinished.discard(run["id"])
             if bookmark_time and singer.utils.strptime_to_utc(run["updated_at"]) < bookmark_time:
                 continue
             yield build_workflow_run(run, schemas, repo_path, state, mdata, already_counted)
             counter.increment()
+
+
+def get_unfinished_run_ids(state, repo_path):
+    bookmark = bookmarks.get_bookmark(state, repo_path, UNFINISHED_WORKFLOW_RUNS_KEY) or {}
+    return set(bookmark.get("ids", []))
+
+
+def write_unfinished_run_ids(state, repo_path, run_ids):
+    if run_ids:
+        singer.write_bookmark(
+            state, repo_path, UNFINISHED_WORKFLOW_RUNS_KEY, {"ids": sorted(run_ids)}
+        )
+    elif bookmarks.get_bookmark(state, repo_path, UNFINISHED_WORKFLOW_RUNS_KEY) is not None:
+        bookmarks.clear_bookmark(state, repo_path, UNFINISHED_WORKFLOW_RUNS_KEY)
+
+
+def is_unfinished(run):
+    return (
+        run.get("status", "completed") != "completed"
+        and singer.utils.strptime_to_utc(run["created_at"])
+        > singer.utils.now() - MAX_WORKFLOW_RUN_AGE
+    )
+
+
+def load_unfinished_runs(repo_path, unfinished, seen_run_ids):
+    for run_id in sorted(unfinished - seen_run_ids):
+        try:
+            response = authed_get(
+                "workflow_runs",
+                api_base_url + "/repos/{}/actions/runs/{}".format(repo_path, run_id),
+                WORKFLOW_RUNS_HEADERS,
+            )
+        except BadGatewayError as e:
+            logger.warning(
+                "Will check workflow run %s in %s again on the next run after repeated 502s: %s",
+                run_id,
+                repo_path,
+                e,
+            )
+            continue
+        if response.status_code == 200:
+            yield response.json()
+        elif response.status_code == 404:
+            unfinished.discard(run_id)
 
 
 def list_workflow_runs(workflow_ids, repo_path, bookmark_time):

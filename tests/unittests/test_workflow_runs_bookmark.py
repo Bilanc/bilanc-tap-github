@@ -5,6 +5,7 @@ from unittest import mock
 import tap_github
 
 REPO = "org/repo"
+UNFINISHED = tap_github.UNFINISHED_WORKFLOW_RUNS_KEY
 REPO_RUNS = "/repos/org/repo/actions/runs"
 SCHEMAS = {"workflows": {"type": "object"}, "workflow_runs": {"type": "object"}}
 MDATA = {"workflows": [], "workflow_runs": []}
@@ -19,8 +20,9 @@ def day(offset):
     return (BOOKMARK + timedelta(days=offset)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def run(run_id, created, updated=None):
+def run(run_id, created, updated=None, status="completed"):
     return {
+        "status": status,
         "id": run_id,
         "created_at": day(created),
         "updated_at": day(created if updated is None else updated),
@@ -29,8 +31,9 @@ def run(run_id, created, updated=None):
 
 
 class MockResponse:
-    def __init__(self, payload, next_url=None):
+    def __init__(self, payload, next_url=None, status_code=200):
         self._payload = payload
+        self.status_code = status_code
         self.links = {"next": {"url": next_url}} if next_url else {}
 
     def json(self):
@@ -38,8 +41,9 @@ class MockResponse:
 
 
 class FakeGithub:
-    def __init__(self, pages, workflow_ids=(1, 2, 3), total=None):
+    def __init__(self, pages, workflow_ids=(1, 2, 3), total=None, by_id=None):
         self.pages = pages
+        self.by_id = by_id or {}
         self.workflow_ids = workflow_ids
         self.total = total
         self.listed = []
@@ -50,6 +54,15 @@ class FakeGithub:
             return MockResponse({"workflows": [{"id": i} for i in self.workflow_ids]})
         if source == "workflow_run_details":
             return MockResponse({})
+        run_id = path.rpartition("/")[2]
+        if run_id.isdigit():
+            self.listed.append((path, 1))
+            found = self.by_id.get(int(run_id))
+            if isinstance(found, Exception):
+                raise found
+            if isinstance(found, int):
+                return MockResponse({}, status_code=found)
+            return MockResponse(found)
         page = int(query.partition("&page=")[2] or 1)
         self.listed.append((path, page))
         pages = self.pages.get(path, [[]])
@@ -63,11 +76,15 @@ class FakeGithub:
         )
 
 
-def sync(github, bookmarked=True, schemas=SCHEMAS):
+def sync(github, bookmarked=True, schemas=SCHEMAS, unfinished=()):
     state = {"bookmarks": {REPO: {"workflow_runs": {"since": day(0)}}}} if bookmarked else {}
+    if unfinished:
+        state["bookmarks"][REPO][UNFINISHED] = {"ids": list(unfinished)}
     with mock.patch("tap_github.authed_get", side_effect=github), mock.patch(
         "tap_github.write_record"
-    ) as write, mock.patch("tap_github.singer.Transformer") as transformer:
+    ) as write, mock.patch("tap_github.singer.Transformer") as transformer, mock.patch(
+        "tap_github.singer.utils.now", return_value=BOOKMARK + timedelta(days=5)
+    ):
         transformer.return_value.__enter__.return_value.transform.side_effect = (
             lambda record, *args, **kwargs: record
         )
@@ -152,6 +169,58 @@ class TestWorkflowRuns(unittest.TestCase):
             state, _ = sync(github, bookmarked=False, schemas=schemas)
             self.assertEqual(github.listed, [])
             self.assertEqual(state, {})
+
+    def saved_ids(self, state):
+        return state["bookmarks"][REPO].get(UNFINISHED, {}).get("ids")
+
+    def test_unfinished_runs_are_remembered_until_too_old(self):
+        github = FakeGithub(
+            {
+                REPO_RUNS: [
+                    [
+                        run(4, 1),
+                        run(3, 1, status="waiting"),
+                        run(2, -2, status="in_progress"),
+                        run(1, -31, status="queued"),
+                    ]
+                ]
+            }
+        )
+
+        self.assertEqual(self.saved_ids(sync(github)[0]), [2, 3])
+
+    def test_run_finishing_after_the_lookback_is_loaded_by_id(self):
+        github = FakeGithub(
+            {REPO_RUNS: [[run(9, 1), run(8, -4)], [run(1, -9, 1)]]}, by_id={1: run(1, -9, 1)}
+        )
+        state, written = sync(github, unfinished=[1])
+
+        self.assertEqual(written, [9, 1])
+        self.assertEqual(github.listed, [(REPO_RUNS, 1), (f"{REPO_RUNS}/1", 1)])
+        self.assertIsNone(self.saved_ids(state))
+
+    def test_listed_unfinished_run_is_not_loaded_again(self):
+        github = FakeGithub({REPO_RUNS: [[run(1, -2, 1)]]})
+        state, written = sync(github, unfinished=[1])
+
+        self.assertEqual(written, [1])
+        self.assertEqual(github.listed, [(REPO_RUNS, 1)])
+        self.assertIsNone(self.saved_ids(state))
+
+    def test_run_still_waiting_is_kept_without_writing_it_again(self):
+        waiting = run(1, -9, status="waiting")
+        state, written = sync(FakeGithub({}, by_id={1: waiting}), unfinished=[1])
+
+        self.assertEqual(written, [])
+        self.assertEqual(self.saved_ids(state), [1])
+
+    def test_deleted_runs_are_dropped_and_failed_checks_are_kept(self):
+        by_id = {1: 404, 2: 403, 3: tap_github.BadGatewayError("502")}
+        state, written = sync(FakeGithub({}, by_id=by_id), unfinished=[1, 2, 3])
+
+        self.assertEqual(written, [])
+        self.assertEqual(self.saved_ids(state), [2, 3])
+        self.assertGreater(state["bookmarks"][REPO]["workflow_runs"]["since"], day(0))
 
 
 if __name__ == "__main__":
