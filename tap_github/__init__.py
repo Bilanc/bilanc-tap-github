@@ -2790,11 +2790,17 @@ def get_workflow_runs(
             if run["id"] in seen_run_ids:
                 continue
             seen_run_ids.add(run["id"])
+            just_finished = False
             if is_unfinished(run):
                 unfinished.add(run["id"])
-            else:
+            elif run["id"] in unfinished:
                 unfinished.discard(run["id"])
-            if bookmark_time and singer.utils.strptime_to_utc(run["updated_at"]) < bookmark_time:
+                just_finished = True
+            if (
+                bookmark_time
+                and not just_finished
+                and singer.utils.strptime_to_utc(run["updated_at"]) < bookmark_time
+            ):
                 continue
             yield build_workflow_run(run, schemas, repo_path, state, mdata, already_counted)
             counter.increment()

@@ -214,6 +214,16 @@ class TestWorkflowRuns(unittest.TestCase):
         self.assertEqual(written, [])
         self.assertEqual(self.saved_ids(state), [1])
 
+    def test_run_that_finished_before_the_bookmark_is_written_after_a_failed_check(self):
+        for github in (
+            FakeGithub({}, by_id={1: run(1, -9, -1)}),
+            FakeGithub({REPO_RUNS: [[run(1, -9, -1)]]}),
+        ):
+            state, written = sync(github, unfinished=[1])
+
+            self.assertEqual(written, [1])
+            self.assertIsNone(self.saved_ids(state))
+
     def test_deleted_runs_are_dropped_and_failed_checks_are_kept(self):
         by_id = {1: 404, 2: 403, 3: tap_github.BadGatewayError("502")}
         state, written = sync(FakeGithub({}, by_id=by_id), unfinished=[1, 2, 3])
